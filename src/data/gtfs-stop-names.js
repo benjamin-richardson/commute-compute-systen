@@ -216,7 +216,13 @@ const STATE_SUBURB_STOPS = {
  * @param {number} lat - Latitude
  * @param {number} lon - Longitude
  * @param {Object} options - { radiusMeters: 1500 }
- * @returns {Object} { train: { id, name, distance, platforms }, tram: { id, name, distance }, bus: { id, name, distance } }
+ * @returns {Object} { train: { id, name, lat, lon, distance, platforms }, tram: { id, name, lat, lon, distance, routeNumber }, bus: { id, name, lat, lon, distance } }
+ *
+ * v5.9.1 (U1 / CR-1): lat/lon fields MUST be included on every returned stop.
+ * The v5.9.0 dynamic route engine (src/engines/dynamic-routes.js) reads
+ * `.lat`/`.lon` off these objects to compute haversine walk legs. Omitting
+ * them causes every route template to abort and the rendered dashboard to
+ * display an empty journey area.
  */
 export function findNearestStops(lat, lon, options = {}) {
   const radius = options.radiusMeters || 1500;
@@ -227,7 +233,7 @@ export function findNearestStops(lat, lon, options = {}) {
     if (!station.lat || !station.lon) continue;
     const dist = haversine(lat, lon, station.lat, station.lon);
     if (dist <= radius && (!result.train || dist < result.train.distance)) {
-      result.train = { id: code, name: cleanStopName(station.name), distance: dist, platforms: station.platforms };
+      result.train = { id: code, name: cleanStopName(station.name), lat: station.lat, lon: station.lon, distance: dist, platforms: station.platforms };
     }
   }
 
@@ -242,7 +248,7 @@ export function findNearestStops(lat, lon, options = {}) {
       const routeMatch = stop.name?.match(/#(\d+)/);
       const routeNum = routeMatch?.[1] || 'unknown';
       if (!tramByRoute[routeNum] || dist < tramByRoute[routeNum].distance) {
-        tramByRoute[routeNum] = { id: stop.id, name: cleanStopName(stop.name), distance: dist, routeNumber: routeNum === 'unknown' ? null : routeNum };
+        tramByRoute[routeNum] = { id: stop.id, name: cleanStopName(stop.name), lat: stop.lat, lon: stop.lon, distance: dist, routeNumber: routeNum === 'unknown' ? null : routeNum };
       }
     }
   }
@@ -258,7 +264,7 @@ export function findNearestStops(lat, lon, options = {}) {
   for (const stop of VIC_BUS_STOPS_WITH_COORDS) {
     const dist = haversine(lat, lon, stop.lat, stop.lon);
     if (dist <= radius && (!result.bus || dist < result.bus.distance)) {
-      result.bus = { id: stop.id, name: cleanStopName(stop.name), distance: dist };
+      result.bus = { id: stop.id, name: cleanStopName(stop.name), lat: stop.lat, lon: stop.lon, distance: dist };
     }
   }
 
@@ -273,7 +279,11 @@ export function findNearestStops(lat, lon, options = {}) {
  * @param {number} lat - Latitude
  * @param {number} lon - Longitude
  * @param {Object} options - { radiusMeters: 1500, count: 3 }
- * @returns {Object} { train: [{ id, name, distance, platforms }], tram: [{ id, name, distance }], bus: [{ id, name, distance }] }
+ * @returns {Object} { train: [{ id, name, lat, lon, distance, platforms }], tram: [{ id, name, lat, lon, distance }], bus: [{ id, name, lat, lon, distance }] }
+ *
+ * v5.9.1 (U1 / CR-1): lat/lon fields MUST be included on every entry so the
+ * dynamic route engine (src/engines/dynamic-routes.js) can read them when
+ * resolving location tokens. Same invariant as findNearestStops above.
  */
 export function findNearestStopsMultiple(lat, lon, options = {}) {
   const radius = options.radiusMeters || 1500;
@@ -287,7 +297,7 @@ export function findNearestStopsMultiple(lat, lon, options = {}) {
     if (!station.lat || !station.lon) continue;
     const dist = haversine(lat, lon, station.lat, station.lon);
     if (dist <= radius) {
-      trains.push({ id: code, name: cleanStopName(station.name), distance: Math.round(dist), platforms: station.platforms });
+      trains.push({ id: code, name: cleanStopName(station.name), lat: station.lat, lon: station.lon, distance: Math.round(dist), platforms: station.platforms });
     }
   }
 
@@ -295,7 +305,7 @@ export function findNearestStopsMultiple(lat, lon, options = {}) {
   for (const stop of VIC_TRAM_STOPS_WITH_COORDS) {
     const dist = haversine(lat, lon, stop.lat, stop.lon);
     if (dist <= radius) {
-      trams.push({ id: stop.id, name: cleanStopName(stop.name), distance: Math.round(dist) });
+      trams.push({ id: stop.id, name: cleanStopName(stop.name), lat: stop.lat, lon: stop.lon, distance: Math.round(dist) });
     }
   }
 
@@ -303,7 +313,7 @@ export function findNearestStopsMultiple(lat, lon, options = {}) {
   for (const stop of VIC_BUS_STOPS_WITH_COORDS) {
     const dist = haversine(lat, lon, stop.lat, stop.lon);
     if (dist <= radius) {
-      buses.push({ id: stop.id, name: cleanStopName(stop.name), distance: Math.round(dist) });
+      buses.push({ id: stop.id, name: cleanStopName(stop.name), lat: stop.lat, lon: stop.lon, distance: Math.round(dist) });
     }
   }
 

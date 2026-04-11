@@ -20,7 +20,7 @@ import CommuteCompute from '../src/engines/commute-compute.js';
 import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops, findNearestStopsMultiple } from '../src/data/gtfs-stop-names.js';
 import { VIC_METRO_STATIONS, VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
 import { haversine } from '../src/utils/haversine.js';
-import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation } from '../src/data/kv-preferences.js';
+import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone } from '../src/data/kv-preferences.js';
 import { renderFullDashboard, renderFullScreenBMP, DISPLAY_DIMENSIONS } from '../src/services/ccdash-renderer.js';
 import { formatLegTitle } from '../src/services/leg-title-formatter.js';
 import { getScenario, getScenarioNames } from '../src/services/journey-scenarios.js';
@@ -2582,6 +2582,31 @@ export default async function handler(req, res) {
       }).join(' → ');
     }
 
+    // v5.9.1 (U4): One-off stale-preference wipe migration.
+    // v5.9.0's T2 live-gated invalidation was not sufficient to clear the
+    // stale preferredTramRoute values that accumulated during testing: the
+    // coord-proximity search at 300m returned live departures for the stale
+    // route (at some nearby parallel-street stop), so `hasLiveForRoute`
+    // passed and the stale value survived. This one-shot wipe clears every
+    // preference key the first time a v5.9.1+ request runs, then sets a
+    // marker so subsequent requests skip the block. Users observe a single
+    // re-detection on their next dashboard load.
+    try {
+      const migrationDone = await getV591MigrationDone().catch(() => false);
+      if (!migrationDone) {
+        await Promise.all([
+          setPreferredTramRoute(null),
+          setPreferredTramStop(null),
+          setPreferredTrainLine(null),
+          setPreferredTrainStation(null)
+        ]);
+        await setV591MigrationDone();
+      }
+    } catch (migrationErr) {
+      // Non-fatal — if the migration write fails, subsequent requests will
+      // retry. Do not block the API request on a migration failure.
+    }
+
     // Load preferred tram route for consistent display (pinned by user)
     let preferredTramRoute = null;
     try { preferredTramRoute = await getPreferredTramRoute(); } catch (e) {}
@@ -3630,15 +3655,33 @@ export default async function handler(req, res) {
           };
         })(),
 
-        // Journey summary (admin panel expects this shape)
+        // Journey summary (admin panel expects this shape).
+        // v5.9.1 (U3 / NEW-N19): Add a leading 'no-commute' branch so non-
+        // commute days (Saturdays, public holidays, and any configured
+        // non-commute state) do not return status: 'late' based on a
+        // meaningless arrivalDiff against the 9am target. onTime and
+        // diffMinutes are null in that branch because there is no meaningful
+        // comparison to make. The renderer already reads isCommuteDay
+        // independently for the "NO COMMUTE TODAY" overlay, so no renderer
+        // change is required.
         summary: {
           leaveNow: currentTime + amPm,
           arriveAt: arriveAtJson,
           totalMinutes,
-          onTime: isTomorrowCommute ? null : arrivalDiff <= 5,
-          diffMinutes: isTomorrowCommute ? null : arrivalDiff,
-          status: isTomorrowCommute ? 'tomorrow' : arrivalDiff > 5 ? 'late' : arrivalDiff < -10 ? 'early' : 'on-time',
-          statusContext: isTomorrowCommute ? 'Tomorrow — services shown are live' : null
+          onTime: !isCommuteDay ? null : (isTomorrowCommute ? null : arrivalDiff <= 5),
+          diffMinutes: !isCommuteDay ? null : (isTomorrowCommute ? null : arrivalDiff),
+          status: !isCommuteDay
+            ? 'no-commute'
+            : isTomorrowCommute
+              ? 'tomorrow'
+              : arrivalDiff > 5
+                ? 'late'
+                : arrivalDiff < -10
+                  ? 'early'
+                  : 'on-time',
+          statusContext: !isCommuteDay
+            ? 'No commute today — services shown are live'
+            : (isTomorrowCommute ? 'Tomorrow — services shown are live' : null)
         },
 
         // Weather (admin panel expects this shape)

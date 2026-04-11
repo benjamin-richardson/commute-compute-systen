@@ -4556,6 +4556,19 @@ Transit leg subtitles MUST include both the origin (boarding) stop name and the 
 
 **Enforcement:** The comprehensive compliance audit greps for `totalMinutes:\s*\d+` and `minutes:\s*\d+` patterns in `src/engines/*.js` and `api/commutecompute.js` and fails on any match outside the allowlist file (`src/engines/dynamic-routes.js`). Add new template shapes to `ROUTE_TEMPLATE_SHAPES` in that file — never add new literals.
 
+### 23.14 Journey Legs Always Populate — Non-Commute Days Are a Renderer Overlay (v5.9.1)
+
+**[CRITICAL]:** `/api/commutecompute?format=json` MUST return a non-empty `journey_legs` array AND a non-empty `alternatives` array on every successful request, regardless of `isCommuteDay`, `isTomorrowCommute`, or `summary.status`. The morning commute is always computed; non-commute days ("NO COMMUTE TODAY", weekends, public holidays) are a RENDERER overlay drawn on top of a populated leg list — NOT a data-suppression signal that empties the engine output.
+
+**Background:** v5.9.0's T1 refactor silently broke this invariant when `src/engines/dynamic-routes.js::resolveLocationToken` could not read `lat`/`lon` fields off `findNearestStops` results (the helper had never included them, and the new dynamic engine was the first caller to require them). Every route template aborted, `discoverRoutes` returned `[]`, and the rendered dashboard displayed a blank journey area between the header and the "WORK — ..." footer. The 4-agent verification swarm missed the regression because no agent visually inspected the rendered dashboard preview; they all treated `journey_legs: []` as expected Saturday behaviour. It is not.
+
+**Required verification rules (v5.9.1 U5):**
+1. `/cc-deploy-verify` Agent A MUST assert `journey_legs.length > 0` AND `alternatives.length > 0` on the live `/api/commutecompute?format=json` response as a BLOCKING check before any other verification, regardless of day or status. Failure is a blocking regression.
+2. `/cc-deploy-verify` Agent D (blind investigator) MUST use the Chrome browser automation tools to navigate to the admin panel, take a screenshot, and visually confirm the rendered TRMNL display preview contains visible leg rows (walk / coffee / tram / train / bus). A blank journey area between the header and the footer is a BLOCKING regression.
+3. Any future refactor of the engine's route-generation path MUST be smoke-tested end-to-end against a real coordinate pair (not just source-level code inspection) before being considered complete.
+
+**Rationale:** "No commute today" is a USER message, not an ENGINE state. The engine always has enough information to compute the morning commute from the configured home → work pair; suppressing leg output on non-commute days is a category error because the admin panel and device preview use the same leg list to display "this is what your tomorrow commute would look like" in tomorrow mode. Empty legs break tomorrow mode, terminus-as-work configurations, and the entire confidence calculation. The invariant is: **compute always, render with day-specific framing**.
+
 ---
 
 ## Section 24: System Architecture Principles (MANDATORY)

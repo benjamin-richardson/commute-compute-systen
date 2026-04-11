@@ -2297,8 +2297,11 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   const coffeeSkipped = data.isCommuteDay !== false && isWithinArrivalWindow && !!coffeeLegSkipped && !isCafeClosedFromData;
   const showCafeBusynessOnly = !hasCoffee && !coffeeSkipped && !cafeClosed && (coffeeLeg || data.cafe_busyness);
   
-  // v1.40: Calculate arrival time early for coffee header display
-  const earlyTotalMinutes = data.total_minutes || data.totalMinutes || data.journeyDuration || 20;
+  // v1.40: Calculate arrival time early for coffee header display.
+  // v5.9.1 (U2 / NEW-N18): Use nullish coalescing so a genuine 0 is respected.
+  // Previously `||` collapsed `0` → literal 20, producing a phantom "20 min"
+  // displayed alongside "NO COMMUTE TODAY" every Saturday and public holiday.
+  const earlyTotalMinutes = data.total_minutes ?? data.totalMinutes ?? data.journeyDuration ?? 0;
   let earlyNowMins = 0;
   if (data.current_time) {
     const earlyTimeMatch = data.current_time.match(/(\d+):(\d+)/);
@@ -2616,8 +2619,11 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   // STATUS BAR (V10 Spec Section 4) - Real-Time Arrival Amendment 2026-01-31
   // =========================================================================
   
-  // Calculate real-time arrival: current time + total journey duration
-  const totalMinutes = data.total_minutes || data.totalMinutes || data.journeyDuration || 20;
+  // Calculate real-time arrival: current time + total journey duration.
+  // v5.9.1 (U2 / NEW-N18): Nullish coalescing so 0 is respected and never
+  // collapses to the literal 20-minute fallback that produced the phantom
+  // "20 min" glyph on non-commute days.
+  const totalMinutes = data.total_minutes ?? data.totalMinutes ?? data.journeyDuration ?? 0;
   const targetArrival = data.arrive_by || data.arrivalTime || '09:00';
   
   // Parse current time from display data or use now
@@ -2796,13 +2802,20 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   const statusBarMidY = statusBarY + statusBarH / 2;
   const statusBarRight = displayWidth - Math.round(16 * sx);
 
-  // 1. Total journey time (always rightmost)
+  // 1. Total journey time (always rightmost).
+  // v5.9.1 (U2 / NEW-N18): Suppress the glyph entirely on non-commute days
+  // (or when totalMinutes is genuinely 0). Previously a hardcoded "20 min"
+  // was drawn alongside "NO COMMUTE TODAY" every Saturday. The renderer now
+  // skips the draw call when there is no meaningful duration to display.
+  const showTotalMinutes = data.isCommuteDay !== false && totalMinutes > 0;
   ctx.textAlign = 'right';
   ctx.font = `bold ${Math.max(11, Math.round(18 * fs))}px Inter, sans-serif`;
-  const statusRight = `${totalMinutes} min`;
-  const totalTimeWidth = ctx.measureText(statusRight).width;
-  ctx.fillText(statusRight, statusBarRight, statusBarMidY);
-  let rightBoundary = statusBarRight - totalTimeWidth - Math.round(10 * sx);
+  const statusRight = showTotalMinutes ? `${totalMinutes} min` : '';
+  const totalTimeWidth = showTotalMinutes ? ctx.measureText(statusRight).width : 0;
+  if (showTotalMinutes) {
+    ctx.fillText(statusRight, statusBarRight, statusBarMidY);
+  }
+  let rightBoundary = statusBarRight - totalTimeWidth - (showTotalMinutes ? Math.round(10 * sx) : 0);
 
   // 2. Disruption badge (if present) — positioned left of total time
   if (disruptionType) {

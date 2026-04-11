@@ -41,7 +41,13 @@ const KEYS = {
   // structure. preferredTrainLine is paired with preferredTrainStation so
   // a lock from one station does not carry over to another.
   PREFERRED_TRAIN_LINE: 'cc:preferred_train_line',
-  PREFERRED_TRAIN_STATION: 'cc:preferred_train_station'
+  PREFERRED_TRAIN_STATION: 'cc:preferred_train_station',
+  // v5.9.1 (U4): one-off migration flag. When a v5.9.1+ request reads this
+  // key and finds it unset, it wipes every preferred-route/line/stop KV
+  // entry (to clear stale values that survived v5.9.0's live-gated
+  // invalidation) and then sets this key to true. Subsequent requests skip
+  // the wipe. See plan file for the full rationale.
+  V591_MIGRATION_DONE: 'cc:v591_migration_done'
 };
 
 // In-memory fallback for local development (no KV configured)
@@ -552,6 +558,26 @@ export async function setPreferredTrainStation(stationId) {
   return await set(KEYS.PREFERRED_TRAIN_STATION, stationId);
 }
 
+// ========================================================================
+// v5.9.1 (U4): one-off migration flag
+// ========================================================================
+
+/**
+ * Check whether the v5.9.1 one-off stale-preference wipe has run.
+ * @returns {Promise<boolean>}
+ */
+export async function getV591MigrationDone() {
+  return (await get(KEYS.V591_MIGRATION_DONE)) === true;
+}
+
+/**
+ * Mark the v5.9.1 one-off stale-preference wipe as done.
+ * @returns {Promise<boolean>}
+ */
+export async function setV591MigrationDone() {
+  return await set(KEYS.V591_MIGRATION_DONE, true);
+}
+
 /**
  * Set the ordered list of preferred tram route numbers.
  * @param {string[]|null} routes - ordered route numbers, or null to clear
@@ -588,5 +614,7 @@ export default {
   setPreferredTrainLine,
   getPreferredTrainStation,
   setPreferredTrainStation,
+  getV591MigrationDone,
+  setV591MigrationDone,
   KEYS
 };
