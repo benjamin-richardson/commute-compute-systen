@@ -2981,11 +2981,21 @@ export default async function handler(req, res) {
       //   P5: Engine-planned route if live data present.
       //   P6: Feed-majority last resort.
       // v5.9.2 (X4): coord-identity is a high-confidence stop-level source
-      // because a 15 m coordinate match is deterministic "same physical stop,
-      // different feed ID". Added to the stop-level set alongside the exact-id
-      // and lenient-scan sources. Coord-proximity (300 m) remains EXCLUDED
-      // because its 300 m radius catches parallel-street routes.
-      const STOP_LEVEL_SOURCES = new Set(['gtfs-rt', 'gtfs-rt-scan', 'gtfs-rt-route', 'gtfs-rt-broad', 'gtfs-rt-coord-identity']);
+      // because a coordinate match within the named identity radius is
+      // deterministic "same physical stop, different feed ID". Added to the
+      // stop-level set alongside the exact-id and lenient-scan sources.
+      // Coord-proximity (300 m) remains EXCLUDED because its 300 m radius
+      // catches parallel-street routes.
+      //
+      // v5.9.3 (Y2): 'gtfs-rt-route' REMOVED from the stop-level set.
+      // processRouteLevelDepartures is a median-stop heuristic used when the
+      // exact stop ID is absent from a trip's sequence — its timing error is
+      // 10–20 min (see opendata-client.js comments at processRouteLevelDepartures).
+      // Treating it as stop-level evidence caused frequency detection in v5.9.2
+      // to misidentify heuristic matches as confirmed identity, which in turn
+      // let transient cascade failures overwrite a previously-correct KV entry.
+      // Route-level is now correctly classified as coord-tier confidence.
+      const STOP_LEVEL_SOURCES = new Set(['gtfs-rt', 'gtfs-rt-scan', 'gtfs-rt-broad', 'gtfs-rt-coord-identity']);
       const hasLiveForRoute = (rn) => trams.some(t => t.isLive && t.routeNumber?.toString() === rn.toString());
       const hasStopLevelForRoute = (rn) => trams.some(t =>
         t.isLive &&
@@ -3038,9 +3048,32 @@ export default async function handler(req, res) {
         if (bestRoute) {
           selectedRoute = bestRoute;
           selectionBranch = bestIsStopLevel ? 'frequency-detected-stop-level' : 'frequency-detected-coord';
-          // Store to KV for persistence across calls (replaces any stale entry)
-          setPreferredTramRoute(bestRoute).catch(() => {});
-          setPreferredTramStop(tramStopId).catch(() => {});
+          // v5.9.3 (Y3): KV WRITE-ONCE GUARD.
+          // Only persist the frequency-detected route to KV when the KV was
+          // empty entering this request. Once populated, the stored preference
+          // MUST NOT be overwritten by subsequent frequency-detection runs —
+          // a transient single-cycle cascade failure (e.g. identity tier
+          // temporarily failing because the feed refreshed between stops)
+          // must not permanently corrupt the stored state.
+          //
+          // The stored KV value legitimately changes only via:
+          //   - v5.8.2 C4-clear in api/admin/preferences.js on address change
+          //   - v5.9.1 U4 one-off migration wipe (consumed)
+          //   - Explicit admin override via setStationOverrides
+          //
+          // Cross-reference: the v5.9.2 X4 cascade still runs passesGate on
+          // every request. If the gate fails for the stored route in a given
+          // cycle, the cascade falls through without overwriting KV — the
+          // existing preference is preserved for the next cycle (30 s cache
+          // TTL per §11.1), giving the coord-identity tier another chance.
+          //
+          // The in-memory preferredTramRoute variable is still updated so
+          // the current-request logic can use it; only the KV persist is
+          // gated.
+          if (!preferredTramRoute) {
+            setPreferredTramRoute(bestRoute).catch(() => {});
+            setPreferredTramStop(tramStopId).catch(() => {});
+          }
           preferredTramRoute = bestRoute;
         }
       }
@@ -3640,20 +3673,36 @@ export default async function handler(req, res) {
         // getDepartures. Never null when tram data is present.
         tramMatchTier: trams?._feedInfo?.matchMethod || null,
         // v5.9.2 (X5): Empirical list of feed stop IDs that resolved to
-        // static coordinates within the identity radius (15 m). Proves
-        // which feed IDs actually reference the user's physical stop —
-        // observable data, not a hardcoded mapping. Useful for diagnosis
-        // and cross-reference against TramTracker.
+        // static coordinates within the identity radius. Proves which feed
+        // IDs actually reference the user's physical stop — observable data,
+        // not a hardcoded mapping. Useful for diagnosis and cross-reference
+        // against TramTracker.
         tramFeedStopIdsResolved: (() => {
           const cascade = trams?._feedInfo?.cascadeAttempts || [];
           const identity = cascade.find(a => a.tier === 'coord-identity');
           return identity?.feedStopIdsResolved || [];
         })(),
+        // v5.9.3 (Y4): Reads from the live cascade attempt; propagates the
+        // v5.9.3 widened radius (TRAM_COORD_IDENTITY_RADIUS_METRES = 40)
+        // automatically because the call site in opendata-client.js attaches
+        // the actual radiusMetres used into the cascadeAttempts entry.
         tramIdentityRadiusMetresUsed: (() => {
           const cascade = trams?._feedInfo?.cascadeAttempts || [];
           const identity = cascade.find(a => a.tier === 'coord-identity');
           return identity?.radiusMetres ?? null;
         })(),
+        // v5.9.3 (Y4): Full cascade tier breakdown for diagnostics and the
+        // admin panel Resolved Inputs display. Pure observable data read
+        // from the v5.9.2 X2 cascadeAttempts — no hardcoded stops, routes,
+        // or station names. Each entry has shape
+        //   { tier, tried, found, ...tier-specific-extras }
+        // where tier is one of: exact-id | alt-ids | lenient-scan |
+        // coord-identity | route-level | coord-proximity. This lets the
+        // admin panel surface which tier actually produced the selected
+        // tram departures for the current cycle, and lets /cc-deploy-verify
+        // Agent A assert that the coord-identity tier is returning live
+        // matches across consecutive cache refreshes.
+        tramCascadeAttempts: trams?._feedInfo?.cascadeAttempts || [],
         // Feed staleness: seconds since GTFS-RT data was fetched
         feed_age_seconds: Math.round((now.getTime() - (trains?._feedInfo?.fetchTime || trams?._feedInfo?.fetchTime || now.getTime())) / 1000)
       },

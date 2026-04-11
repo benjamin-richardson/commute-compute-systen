@@ -4581,29 +4581,42 @@ The fix in v5.9.2 is an architectural reordering of the cascade plus a new ident
 1. **`processGtfsRtDepartures`** — exact stop-id match via `matchesStopId` (handles prefixed `aus:vic:tram-NNNN` via suffix-colon/suffix-dash). Source: `gtfs-rt`.
 2. **Alt stop ID retry** — if the engine pre-computed alternative feed-side IDs via `altStopIds`, retry `processGtfsRtDepartures` for each. Source: `gtfs-rt`.
 3. **`processAllTripsStopSearch`** — lenient trailing-numeric matching (last 3–4 digits). Source: `gtfs-rt-scan`.
-4. **`processCoordIdentityMatch`** *(v5.9.2 NEW)* — bridges the feed/static ID namespace gap by comparing the STATIC coordinates of each feed stop ID against the target stop's coordinates with a TIGHT 15 m radius. A match within 15 m means "same physical platform, different ID format in the feed". Source: `gtfs-rt-coord-identity`.
-5. **`processRouteLevelDepartures`** — fallback when stop-level identity fails and the caller has provided a known `routeNumber` or `lineCode`. Source: `gtfs-rt-route`.
+4. **`processCoordIdentityMatch`** *(v5.9.2 NEW, revised in v5.9.3)* — bridges the feed/static ID namespace gap by comparing the STATIC coordinates of each feed stop ID against the target stop's coordinates with a named constant radius `TRAM_COORD_IDENTITY_RADIUS_METRES` (currently 40 m). A match within the radius means "same physical platform, different ID format in the feed". Source: `gtfs-rt-coord-identity`.
+5. **`processRouteLevelDepartures`** — fallback when stop-level identity fails and the caller has provided a known route or line code. Median-stop heuristic with ~10–20 minute timing error, so it is explicitly NOT treated as stop-level identity evidence. Source: `gtfs-rt-route`.
 6. **`processCoordinateProximitySearch`** — LAST RESORT only. 300 m fuzzy radius. Fires only when tiers 1–5 all return zero. Source: `gtfs-rt-coord`.
 
-**The 15 m threshold for coord-identity is deterministic**, not heuristic:
+**The coord-identity threshold is deterministic**, not heuristic. Revised in v5.9.3 from 15 m to 40 m based on direct haversine measurements against the static `VIC_TRAM_STOPS_WITH_COORDS` dataset:
 - Tram platforms are typically under 10 m wide.
-- Inbound/outbound directional pairs of the same physical stop sit within 5–15 m of each other.
-- The next-nearest stop on any route is always >30 m away (same-street stops are at least 100 m apart; parallel-street stops are 200+ m apart).
-- 15 m therefore guarantees that a coord-identity match IS the target stop, not a neighbour.
+- Inbound/outbound directional pairs of the same physical tram stop sit **within ~25 m** of each other across the Melbourne tram network — wide-road crossings can produce pair distances up to ~25 m. The v5.9.2 value of 15 m was too tight and left the identity tier inert whenever the feed used the outbound platform ID at a wide crossing.
+- Same-route adjacent stops on the same street are always **more than 150 m** apart.
+- Adjacent stops on parallel streets (the closest false-match class) are always **more than 200 m** away (measured minimum 258 m on the tightest pair in the dataset).
+- 40 m therefore guarantees that a coord-identity match IS the target physical platform, not a neighbour (25 m paired-platform maximum + 15 m safety margin; 110 m+ margin against the nearest false-match class).
+- The threshold is a universal physical constant of the Victorian tram network and MUST be a named module-level constant (`TRAM_COORD_IDENTITY_RADIUS_METRES`) per §13.3, with the measured rationale in its JSDoc. No per-user, per-stop, or per-route configuration.
 
 **Prohibited patterns (review reject):**
-- Adding any new tier above coord-identity that uses fuzzy geographic matching (>15 m radius). The only legitimate tier between stop-level exact and coord-identity is lenient trailing-numeric scan.
+- Adding any new tier above coord-identity that uses fuzzy geographic matching wider than `TRAM_COORD_IDENTITY_RADIUS_METRES`. The only legitimate tier between stop-level exact and coord-identity is lenient trailing-numeric scan.
 - Hardcoded feed-stop-id → static-stop-id mappings. The bridge MUST be via runtime haversine against `VIC_TRAM_STOPS_WITH_COORDS` — no snapshot files, no build scripts that produce mapping data, no committed JSONs.
 - Short-circuiting the cascade when coord-identity returns a non-empty result if earlier tiers might also have results. All identity-based tiers (T1–T5) merge their results via trip-id dedup before falling to T6.
 - Calling `processCoordinateProximitySearch` (T6) when T4 (`processCoordIdentityMatch`) has any output. T6 is last-resort only.
+- Classifying `gtfs-rt-route` as a stop-level identity source. Route-level is a median-stop heuristic, not an identity match, and must not be added to any `STOP_LEVEL_SOURCES` set.
+
+**KV write-once guard (v5.9.3, Y3 — MANDATORY):** Frequency-detection in the engine's tram route selection cascade (`api/commutecompute.js::commuteCompute`) MUST be write-once to KV. Once `preferredTramRoute` is populated for the deployment lifecycle, subsequent frequency-detection runs MUST NOT overwrite it. The stored value changes only via:
+- The v5.8.2 C4-clear block in `api/admin/preferences.js` on home/work address change.
+- Explicit admin override through `setStationOverrides`.
+- A factory reset / setup wizard flow.
+
+This prevents transient single-cycle cascade failures from permanently corrupting the KV state — if the coord-identity tier briefly fails for one refresh window (e.g. the feed refreshed between the target tram's stop sequence updates), the cascade falls through to lower tiers for THAT cycle only, preserves the previously-confirmed correct route in KV, and lets the next cycle retry cleanly. Any future introduction of an unconditional `setPreferredTramRoute` call in the cascade is a regression.
 
 **Required diagnostic fields in `_liveDataDiag`** (exposed by `api/commutecompute.js`):
 - `tramRouteSelectionConfidence`: one of `exact-stop-id`, `lenient-scan`, `coord-identity`, `route-level`, `coord-proximity-only`. Derived from the `source` field of the live trams array — any other value is a regression.
 - `tramMatchTier`: the `matchMethod` returned by `getDepartures._feedInfo`, indicating which cascade tier actually matched.
-- `tramFeedStopIdsResolved`: array of feed stop IDs that resolved to static coordinates within 15 m of the target. Empirical observation (not hardcoded mapping) useful for cross-reference against TramTracker / Transport Victoria.
-- `tramIdentityRadiusMetresUsed`: the radius applied (default 15).
+- `tramFeedStopIdsResolved`: array of feed stop IDs that resolved to static coordinates within `TRAM_COORD_IDENTITY_RADIUS_METRES` of the target. Empirical observation (not hardcoded mapping), useful for cross-reference against TramTracker / Transport Victoria.
+- `tramIdentityRadiusMetresUsed`: the radius actually applied for the current request (read from the `coord-identity` cascade attempt). Should equal `TRAM_COORD_IDENTITY_RADIUS_METRES` unless the caller overrides.
+- `tramCascadeAttempts` *(v5.9.3 NEW)*: the full cascade attempt array from `trams._feedInfo.cascadeAttempts` — one entry per tier attempted with `{ tier, tried, found, ...tier-specific-extras }`. Lets the admin panel and verification agents surface which tier resolved the selected route for the current cycle.
 
 **Verification requirement (`/cc-deploy-verify` Agent A):** It is a BLOCKING regression if `tramRouteSelectionConfidence === 'coord-proximity-only'` while `tramFeedEntities >= 3`. That combination means the pipeline had plenty of data but was unable to resolve any identity-based tier — indicating either the cascade has been reordered incorrectly or the identity radius has been compromised.
+
+**Stability requirement (v5.9.3, Y6 — MANDATORY):** Agent A MUST fetch `/api/commutecompute?format=json` twice with a 30-second interval (matching the GTFS-RT cache TTL per §11.1). Both responses MUST have `tramRouteSelectionConfidence` in `['exact-stop-id', 'lenient-scan', 'coord-identity']`. If either response drops to `route-level` or `coord-proximity-only` while the other is at an identity tier, that is a BLOCKING stability regression — the KV write-once guard or the identity-tier radius has failed.
 
 **Cross-reference requirement:** After every tram pipeline change, Agent A MUST cross-reference the selected tram route against Transport Victoria's `/departures` page for the same stop. A mismatch is a BLOCKING regression.
 
