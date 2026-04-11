@@ -1075,3 +1075,366 @@ describe('buildNextDepartures — v5.9.7 CC2 (catchability filter + telemetry)',
   });
 });
 
+// ========================================================================
+// v5.9.8 (DD1 + DD4) — Home coordinate freshness invariant
+// ========================================================================
+//
+// Pure-function replicas of the api/commutecompute.js::ensureFreshHomeCoords
+// helper. When the inline code in api/commutecompute.js is updated, these
+// replicas MUST be updated in lock-step — same pattern as the other pure
+// replicas in this file. Fixtures use arithmetic offsets from a synthetic
+// base coordinate with generic labels (STOP_A, SYNTH_HOME) per §1.1.
+
+import crypto from 'node:crypto';
+import { haversine as haversineFn } from '../src/utils/haversine.js';
+
+const HOME_COORD_DRIFT_THRESHOLD_M = 75;
+const HOME_COORD_REJECT_THRESHOLD_M = 2000;
+
+function _canonAddr(addr) {
+  if (!addr || typeof addr !== 'string') return '';
+  return addr.toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+function _addrHash(addr) {
+  const canon = _canonAddr(addr);
+  if (!canon) return '';
+  return crypto.createHash('sha1').update(canon).digest('hex').slice(0, 12);
+}
+
+/**
+ * Pure-function replica of ensureFreshHomeCoords() for test coverage.
+ * Takes a mock geocoder function so the test controls what "fresh" returns.
+ * Returns { home, source } matching the live code's verdict semantics.
+ */
+async function ensureFreshHomeCoordsReplica(kvPrefs, mockGeocode) {
+  const home = kvPrefs?.locations?.home;
+  const address = home?.address || kvPrefs?.addresses?.home || null;
+  if (!address) return { home: home || null, source: 'no-address' };
+
+  const storedLat = home?.lat != null ? Number(home.lat) : null;
+  const storedLon = home?.lon != null ? Number(home.lon) : null;
+  const storedCoord = (storedLat != null && storedLon != null) ? { lat: storedLat, lon: storedLon } : null;
+  const freshHash = _addrHash(address);
+  const storedHash = home?._addressHash || null;
+
+  if (storedHash && storedHash === freshHash && storedCoord) {
+    return {
+      home: { ...home, lat: storedCoord.lat, lon: storedCoord.lon, _addressHash: storedHash },
+      source: 'cached-hash-match'
+    };
+  }
+
+  let fresh = null;
+  try {
+    fresh = await mockGeocode(address);
+  } catch (err) {
+    return { home: home || null, source: 'geocode-failed' };
+  }
+  if (!fresh || fresh.lat == null || fresh.lon == null) {
+    return { home: home || null, source: 'geocode-empty' };
+  }
+
+  if (storedCoord) {
+    const drift = haversineFn(storedCoord.lat, storedCoord.lon, fresh.lat, fresh.lon);
+    if (drift > HOME_COORD_REJECT_THRESHOLD_M) {
+      return { home: home || null, source: 'geocode-rejected-too-far', drift: Math.round(drift) };
+    }
+    if (drift <= HOME_COORD_DRIFT_THRESHOLD_M) {
+      return {
+        home: { ...home, lat: storedCoord.lat, lon: storedCoord.lon, _addressHash: freshHash },
+        source: 'cached-drift-ok',
+        drift: Math.round(drift)
+      };
+    }
+    // drift exceeds threshold but is within rejection bound — corrective overwrite
+    return {
+      home: { ...home, address, lat: Number(fresh.lat), lon: Number(fresh.lon), _addressHash: freshHash },
+      source: 'geocode-drift-corrected',
+      drift: Math.round(drift)
+    };
+  }
+
+  return {
+    home: { ...(home || {}), address, lat: Number(fresh.lat), lon: Number(fresh.lon), _addressHash: freshHash },
+    source: 'geocode-first'
+  };
+}
+
+describe('ensureFreshHomeCoords — v5.9.8 (DD1 + DD4 home coord freshness invariant)', () => {
+  // Synthetic base coordinate — a plausible inner-Melbourne lat/lon but
+  // specifically NOT any real address. Offsets are arithmetic.
+  const SYNTH_BASE = { lat: -37.8000, lon: 145.0000 };
+  const SYNTH_ADDRESS = 'A street, A suburb, AU';
+
+  const mockGeocodeFresh = async () => ({ lat: SYNTH_BASE.lat, lon: SYNTH_BASE.lon });
+  const mockGeocodeFailed = async () => { throw new Error('geocode-timeout'); };
+  const mockGeocodeEmpty = async () => null;
+
+  it('DD4 migration: no address hash in KV → re-geocode and return fresh coord', async () => {
+    // Pre-v5.9.8 KV state: stored coord is 300 m east of the real address,
+    // with no `_addressHash` present (legacy state). Expected: fresh geocode
+    // runs, returns the corrected coord, and the new home object has the
+    // fresh-computed address hash.
+    const staleLonOffset = 0.0034; // ~300 m at this latitude
+    const kvPrefs = {
+      locations: {
+        home: {
+          address: SYNTH_ADDRESS,
+          lat: SYNTH_BASE.lat,
+          lon: SYNTH_BASE.lon + staleLonOffset
+        }
+      }
+    };
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, mockGeocodeFresh);
+    assert.equal(result.source, 'geocode-drift-corrected',
+      'Must report a drift correction was performed');
+    assert.equal(result.home.lat, SYNTH_BASE.lat, 'lat must be the fresh-geocoded value');
+    assert.equal(result.home.lon, SYNTH_BASE.lon, 'lon must be the fresh-geocoded value');
+    assert.ok(result.home._addressHash, 'New home object must carry an address hash');
+    assert.ok(result.drift > HOME_COORD_DRIFT_THRESHOLD_M,
+      'Drift must exceed the jitter threshold to trigger the corrective path');
+  });
+
+  it('DD1 fast path: hash matches stored coord → trust cache, no geocode', async () => {
+    const hash = _addrHash(SYNTH_ADDRESS);
+    const kvPrefs = {
+      locations: {
+        home: {
+          address: SYNTH_ADDRESS,
+          lat: SYNTH_BASE.lat,
+          lon: SYNTH_BASE.lon,
+          _addressHash: hash
+        }
+      }
+    };
+    let geocodeCallCount = 0;
+    const spyGeocode = async () => { geocodeCallCount += 1; return mockGeocodeFresh(); };
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, spyGeocode);
+    assert.equal(result.source, 'cached-hash-match', 'Source must be the fast-path cache verdict');
+    assert.equal(geocodeCallCount, 0, 'Geocoder MUST NOT be called on the fast path');
+    assert.equal(result.home.lat, SYNTH_BASE.lat);
+    assert.equal(result.home.lon, SYNTH_BASE.lon);
+  });
+
+  it('DD1 drift within jitter threshold → preserve stored coord, refresh hash only', async () => {
+    // Stored coord is 50 m off the fresh-geocoded value — below the 75 m
+    // jitter threshold. Expected: stored coord is preserved (no lat/lon
+    // churn) but the hash is refreshed so future requests hit the fast
+    // path.
+    const jitterLonOffset = 0.00056; // ~50 m at this latitude
+    const kvPrefs = {
+      locations: {
+        home: {
+          address: SYNTH_ADDRESS,
+          lat: SYNTH_BASE.lat,
+          lon: SYNTH_BASE.lon + jitterLonOffset
+          // Note: no _addressHash, so the fast path is skipped
+        }
+      }
+    };
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, mockGeocodeFresh);
+    assert.equal(result.source, 'cached-drift-ok', 'Must report a jitter-tolerance cache hit');
+    assert.equal(result.home.lat, SYNTH_BASE.lat, 'Stored lat preserved');
+    assert.equal(result.home.lon, SYNTH_BASE.lon + jitterLonOffset, 'Stored lon preserved');
+    assert.ok(result.home._addressHash, 'Address hash must be refreshed');
+    assert.ok(result.drift <= HOME_COORD_DRIFT_THRESHOLD_M,
+      'Drift must be at or below the jitter threshold');
+  });
+
+  it('DD1 sanity guard: fresh is absurdly far from stored → reject fresh, keep stored', async () => {
+    // Stored coord is correct; mock geocoder returns a confused result
+    // 5 km away (e.g. a same-named suburb in another city). The sanity
+    // guard must reject the fresh value and keep the stored coord.
+    const kvPrefs = {
+      locations: {
+        home: {
+          address: SYNTH_ADDRESS,
+          lat: SYNTH_BASE.lat,
+          lon: SYNTH_BASE.lon
+        }
+      }
+    };
+    const confusedGeocode = async () => ({ lat: SYNTH_BASE.lat + 0.045, lon: SYNTH_BASE.lon }); // ~5 km
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, confusedGeocode);
+    assert.equal(result.source, 'geocode-rejected-too-far',
+      'Must reject fresh as a vendor misresolve');
+    assert.equal(result.home.lat, SYNTH_BASE.lat, 'Stored lat preserved');
+    assert.equal(result.home.lon, SYNTH_BASE.lon, 'Stored lon preserved');
+  });
+
+  it('DD1 geocoder failure → fall back to stored coord, request never aborts', async () => {
+    const kvPrefs = {
+      locations: {
+        home: {
+          address: SYNTH_ADDRESS,
+          lat: SYNTH_BASE.lat,
+          lon: SYNTH_BASE.lon + 0.005 // 400 m drift — would normally trigger correction
+        }
+      }
+    };
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, mockGeocodeFailed);
+    assert.equal(result.source, 'geocode-failed',
+      'Geocoder timeout must produce a fallback verdict');
+    // Stored coord is returned unchanged — the request never aborts on a
+    // geocoding failure
+    assert.equal(result.home.lat, SYNTH_BASE.lat);
+    assert.equal(result.home.lon, SYNTH_BASE.lon + 0.005);
+  });
+
+  it('DD1 geocoder returns empty → fall back to stored coord', async () => {
+    const kvPrefs = {
+      locations: {
+        home: {
+          address: SYNTH_ADDRESS,
+          lat: SYNTH_BASE.lat,
+          lon: SYNTH_BASE.lon
+        }
+      }
+    };
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, mockGeocodeEmpty);
+    assert.equal(result.source, 'geocode-empty',
+      'Geocoder empty result must produce an explicit fallback reason');
+    assert.equal(result.home.lat, SYNTH_BASE.lat);
+  });
+
+  it('no address at all → short-circuit without calling the geocoder', async () => {
+    const kvPrefs = { locations: { home: { lat: SYNTH_BASE.lat, lon: SYNTH_BASE.lon } } };
+    let geocodeCallCount = 0;
+    const spyGeocode = async () => { geocodeCallCount += 1; return mockGeocodeFresh(); };
+    const result = await ensureFreshHomeCoordsReplica(kvPrefs, spyGeocode);
+    assert.equal(result.source, 'no-address');
+    assert.equal(geocodeCallCount, 0, 'Geocoder MUST NOT be called when no address is present');
+  });
+});
+
+// ========================================================================
+// v5.9.8 (DD2) — Tram stop coord override hardening telemetry
+// ========================================================================
+
+/**
+ * Pure-function replica of the v5.9.8 DD2 tram stop coord override block
+ * in api/commutecompute.js. Returns both the resolved coord (to write
+ * into tramApiOptions) and the diagnostic object (to surface on
+ * _liveDataDiag.tramStopCoordOverride).
+ */
+function computeTramStopCoordOverride({ tramStopId, datasetLookup, nearestHelperLookup, homeCoords }) {
+  const diag = {
+    attempted: false,
+    tramStopId: tramStopId ? String(tramStopId) : null,
+    resolved: false,
+    fallbackUsed: null,
+    resolvedLat: null,
+    resolvedLon: null
+  };
+  let lat = null;
+  let lon = null;
+  if (tramStopId) {
+    diag.attempted = true;
+    const ref = datasetLookup(String(tramStopId));
+    if (ref?.lat != null && ref?.lon != null) {
+      lat = ref.lat;
+      lon = ref.lon;
+      diag.resolved = true;
+      diag.resolvedLat = Number(lat.toFixed(6));
+      diag.resolvedLon = Number(lon.toFixed(6));
+    } else if (homeCoords?.lat && homeCoords?.lon) {
+      const nearby = nearestHelperLookup(homeCoords.lat, homeCoords.lon);
+      if (nearby?.lat && nearby?.lon) {
+        lat = nearby.lat;
+        lon = nearby.lon;
+        diag.fallbackUsed = 'nearest-stop-helper';
+        diag.resolvedLat = Number(nearby.lat.toFixed(6));
+        diag.resolvedLon = Number(nearby.lon.toFixed(6));
+      } else {
+        lat = homeCoords.lat;
+        lon = homeCoords.lon;
+        diag.fallbackUsed = 'home-coords-last-resort';
+        diag.resolvedLat = Number(homeCoords.lat.toFixed(6));
+        diag.resolvedLon = Number(homeCoords.lon.toFixed(6));
+      }
+    } else {
+      diag.fallbackUsed = 'no-home-coords-available';
+    }
+  }
+  return { lat, lon, diag };
+}
+
+describe('tramStopCoordOverride — v5.9.8 (DD2 tram stop coord override hardening)', () => {
+  const STOP_A_ID = 'A001';
+  const STOP_A_COORD = { lat: -37.8001, lon: 145.0001 };
+  const STOP_B_COORD = { lat: -37.8005, lon: 145.0008 };
+  const SYNTH_HOME = { lat: -37.8010, lon: 145.0015 };
+
+  const datasetHit = (id) => (id === STOP_A_ID ? STOP_A_COORD : null);
+  const datasetMiss = () => null;
+  const nearbyHit = () => STOP_B_COORD;
+  const nearbyMiss = () => null;
+
+  it('success path: exact dataset lookup resolves → resolved=true, no fallback', () => {
+    const { lat, lon, diag } = computeTramStopCoordOverride({
+      tramStopId: STOP_A_ID,
+      datasetLookup: datasetHit,
+      nearestHelperLookup: nearbyHit,
+      homeCoords: SYNTH_HOME
+    });
+    assert.equal(lat, STOP_A_COORD.lat);
+    assert.equal(lon, STOP_A_COORD.lon);
+    assert.equal(diag.attempted, true);
+    assert.equal(diag.resolved, true);
+    assert.equal(diag.fallbackUsed, null);
+    assert.equal(diag.resolvedLat, Number(STOP_A_COORD.lat.toFixed(6)));
+  });
+
+  it('fallback path: dataset miss but nearest helper returns a stop → fallbackUsed=nearest-stop-helper', () => {
+    const { lat, lon, diag } = computeTramStopCoordOverride({
+      tramStopId: 'UNKNOWN',
+      datasetLookup: datasetMiss,
+      nearestHelperLookup: nearbyHit,
+      homeCoords: SYNTH_HOME
+    });
+    assert.equal(lat, STOP_B_COORD.lat);
+    assert.equal(lon, STOP_B_COORD.lon);
+    assert.equal(diag.attempted, true);
+    assert.equal(diag.resolved, false);
+    assert.equal(diag.fallbackUsed, 'nearest-stop-helper');
+  });
+
+  it('last-resort path: dataset miss AND nearest helper miss → fallbackUsed=home-coords-last-resort', () => {
+    const { lat, lon, diag } = computeTramStopCoordOverride({
+      tramStopId: 'UNKNOWN',
+      datasetLookup: datasetMiss,
+      nearestHelperLookup: nearbyMiss,
+      homeCoords: SYNTH_HOME
+    });
+    assert.equal(lat, SYNTH_HOME.lat);
+    assert.equal(lon, SYNTH_HOME.lon);
+    assert.equal(diag.fallbackUsed, 'home-coords-last-resort');
+  });
+
+  it('no-home-coords path: dataset miss AND no home coords → fallbackUsed=no-home-coords-available, no lat/lon set', () => {
+    const { lat, lon, diag } = computeTramStopCoordOverride({
+      tramStopId: 'UNKNOWN',
+      datasetLookup: datasetMiss,
+      nearestHelperLookup: nearbyHit,
+      homeCoords: null
+    });
+    assert.equal(lat, null);
+    assert.equal(lon, null);
+    assert.equal(diag.fallbackUsed, 'no-home-coords-available');
+  });
+
+  it('no tram stop id → not attempted, no diagnostic values set', () => {
+    const { lat, lon, diag } = computeTramStopCoordOverride({
+      tramStopId: null,
+      datasetLookup: datasetHit,
+      nearestHelperLookup: nearbyHit,
+      homeCoords: SYNTH_HOME
+    });
+    assert.equal(lat, null);
+    assert.equal(lon, null);
+    assert.equal(diag.attempted, false);
+    assert.equal(diag.resolved, false);
+  });
+});
+

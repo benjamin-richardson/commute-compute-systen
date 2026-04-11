@@ -20,7 +20,7 @@ import CommuteCompute from '../src/engines/commute-compute.js';
 import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops, findNearestStopsMultiple, lookupMetroStationCoords, findNearestTramStopNearCoords } from '../src/data/gtfs-stop-names.js';
 import { VIC_METRO_STATIONS, VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
 import { haversine } from '../src/utils/haversine.js';
-import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone, getV594MigrationDone, setV594MigrationDone, getV596MigrationDone, setV596MigrationDone } from '../src/data/kv-preferences.js';
+import { getTransitApiKey, getPreferences, setPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone, getV594MigrationDone, setV594MigrationDone, getV596MigrationDone, setV596MigrationDone, getV598HomeCoordMigrationDone, setV598HomeCoordMigrationDone } from '../src/data/kv-preferences.js';
 import { renderFullDashboard, renderFullScreenBMP, DISPLAY_DIMENSIONS } from '../src/services/ccdash-renderer.js';
 import { formatLegTitle } from '../src/services/leg-title-formatter.js';
 import { getScenario, getScenarioNames } from '../src/services/journey-scenarios.js';
@@ -192,13 +192,213 @@ function formatDateParts(date, state) {
   };
 }
 
+// v5.9.8 (DD1 / DD4): Home coordinate freshness invariant.
+//
+// Every downstream consumer of the stored home coordinate — the nearest-stop
+// finder, the tram cascade target-coord resolver, the dynamic-route engine's
+// walk-leg computation, and every diagnostic helper — reads
+// `kvPrefs.locations.home.lat/lon` directly. The pre-v5.9.8 write path (Setup
+// Wizard, admin panel edits, manual pin drags) could persist a coord that did
+// not match the stored `home.address`. Any drift silently poisoned downstream
+// logic: the nearest-stop finder picks the wrong boarding station, and the
+// cascade compares feed stops against the wrong target coord (outside the
+// identity-tier radius).
+//
+// The v5.9.8 DD1 + DD4 fix stores a short hash of the canonicalised address
+// alongside the coord. On each request:
+//   - If the hash is missing (pre-v5.9.8 legacy state, or first request after
+//     an address change), re-geocode `home.address` and overwrite the stored
+//     lat/lon with the fresh value. This is the one-off DD4 migration wipe.
+//   - If the hash matches the current address, trust the stored coord (free
+//     fast path; no network call).
+//   - If the hash mismatches, re-geocode (DD1 defensive path for future
+//     address changes that bypass Setup Wizard re-geocoding).
+//
+// Sanity guards:
+//   - If the geocoder times out, errors, or returns an empty result, fall
+//     back to the stored coord and emit a skip reason in telemetry. The
+//     request never aborts on a geocoding failure.
+//   - If the fresh geocoder result is more than HOME_COORD_REJECT_THRESHOLD_M
+//     from the stored coord, the fresh result is treated as a vendor
+//     misresolve and the stored coord is kept. This guards against a
+//     free-tier geocoder confusing the address with a same-named suburb in
+//     another city.
+//   - If the fresh geocoder result is within HOME_COORD_DRIFT_THRESHOLD_M of
+//     the stored coord, the stored coord is preserved (avoiding lat/lon
+//     churn from vendor jitter); only the address hash is refreshed.
+//
+// Telemetry:
+//   - `_liveDataDiag.homeCoordFreshness` surfaces the source ('cached',
+//     'geocode-fresh', 'geocode-drift-corrected', 'geocode-rejected',
+//     'geocode-failed', 'no-address', 'geocode-empty'), drift distance when
+//     applicable, and which coord was ultimately used. This field is the
+//     primary evidence a deployment verification pass reads to confirm DD1
+//     executed.
+
+const HOME_COORD_DRIFT_THRESHOLD_M = 75;   // below this: trust stored, refresh hash only
+const HOME_COORD_REJECT_THRESHOLD_M = 2000; // above this: reject fresh as vendor misresolve
+const HOME_COORD_GEOCODE_TIMEOUT_MS = 5000;
+
+// In-memory cache for the per-serverless-instance warm path. Key is the
+// canonicalised address; value is { coord, hash, timestamp }. This avoids
+// re-hitting the free-tier geocoder when the same address is resolved twice
+// within a short window across cold-start reuses.
+const _freshHomeCoordMemoryCache = new Map();
+const _freshHomeCoordMemoryTtlMs = 10 * 60 * 1000; // 10 min
+
+function _canonicaliseAddress(address) {
+  if (!address || typeof address !== 'string') return '';
+  return address.toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+function _addressHash(address) {
+  const canonical = _canonicaliseAddress(address);
+  if (!canonical) return '';
+  return crypto.createHash('sha1').update(canonical).digest('hex').slice(0, 12);
+}
+
+async function _runGeocodeWithTimeout(address, timeoutMs) {
+  // Serverless-safe lazy import so the geocoding service module is only
+  // loaded when the migration or drift path actually needs to run. Keeps
+  // cold-start import cost down on the warm fast path.
+  const { default: GeocodingService } = await import('../src/services/geocoding-service.js');
+  const service = new GeocodingService({});
+  return await Promise.race([
+    service.geocode(address, { country: 'AU' }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('geocode-timeout')), timeoutMs))
+  ]);
+}
+
+/**
+ * v5.9.8 (DD1 + DD4): Return a fresh-verified home coord object given the
+ * KV preferences. May mutate KV (via setPreferences) when the stored coord
+ * is stale or missing an address hash. Always returns SOMETHING sensible
+ * so the caller can proceed — the request never aborts on geocoding failure.
+ *
+ * @param {Object} kvPrefs - raw preferences object from getPreferences()
+ * @param {Object} diag - optional telemetry object; freshness source is
+ *   written to `diag.homeCoordFreshness` if provided
+ * @returns {Promise<{kvPrefs: Object, home: {address, lat, lon, _addressHash}|null}>}
+ */
+async function ensureFreshHomeCoords(kvPrefs, diag) {
+  const diagOut = diag || {};
+  const home = kvPrefs?.locations?.home;
+  const address = home?.address || kvPrefs?.addresses?.home || null;
+
+  // Guard 1: no address at all — nothing to verify against
+  if (!address) {
+    diagOut.homeCoordFreshness = { source: 'no-address' };
+    return { kvPrefs, home: home || null };
+  }
+
+  const storedLat = home?.lat != null ? Number(home.lat) : null;
+  const storedLon = home?.lon != null ? Number(home.lon) : null;
+  const storedCoord = (storedLat != null && storedLon != null) ? { lat: storedLat, lon: storedLon } : null;
+  const freshHash = _addressHash(address);
+  const storedHash = home?._addressHash || null;
+
+  // Fast path: hash matches and a coord is stored → trust it
+  if (storedHash && storedHash === freshHash && storedCoord) {
+    diagOut.homeCoordFreshness = { source: 'cached-hash-match' };
+    return {
+      kvPrefs,
+      home: { ...home, lat: storedCoord.lat, lon: storedCoord.lon, _addressHash: storedHash }
+    };
+  }
+
+  // Memory cache check — avoid hitting the free-tier geocoder on repeat
+  // requests within the same serverless instance warm window
+  const canonical = _canonicaliseAddress(address);
+  const memoryEntry = _freshHomeCoordMemoryCache.get(canonical);
+  if (memoryEntry && (Date.now() - memoryEntry.timestamp) < _freshHomeCoordMemoryTtlMs) {
+    diagOut.homeCoordFreshness = { source: 'memory-cache' };
+    const mergedHome = { ...home, lat: memoryEntry.coord.lat, lon: memoryEntry.coord.lon, _addressHash: memoryEntry.hash };
+    // Persist to KV if the stored value differs from the cached fresh value
+    if (!storedHash || storedHash !== memoryEntry.hash) {
+      const updated = { ...kvPrefs, locations: { ...(kvPrefs.locations || {}), home: mergedHome } };
+      setPreferences(updated).catch(() => {});
+      return { kvPrefs: updated, home: mergedHome };
+    }
+    return { kvPrefs, home: mergedHome };
+  }
+
+  // Slow path: run the geocoder
+  let fresh = null;
+  try {
+    fresh = await _runGeocodeWithTimeout(address, HOME_COORD_GEOCODE_TIMEOUT_MS);
+  } catch (err) {
+    diagOut.homeCoordFreshness = { source: 'geocode-failed', error: (err && err.message) || 'unknown' };
+    return { kvPrefs, home: home || null };
+  }
+
+  if (!fresh || fresh.lat == null || fresh.lon == null) {
+    diagOut.homeCoordFreshness = { source: 'geocode-empty' };
+    return { kvPrefs, home: home || null };
+  }
+
+  // Sanity guard: reject fresh if it's absurdly far from stored
+  if (storedCoord) {
+    const drift = haversine(storedCoord.lat, storedCoord.lon, fresh.lat, fresh.lon);
+    if (drift > HOME_COORD_REJECT_THRESHOLD_M) {
+      diagOut.homeCoordFreshness = {
+        source: 'geocode-rejected-too-far',
+        driftMetres: Math.round(drift)
+      };
+      return { kvPrefs, home: home || null };
+    }
+    if (drift <= HOME_COORD_DRIFT_THRESHOLD_M) {
+      // Vendor jitter — keep stored coord but refresh the hash and memory cache
+      diagOut.homeCoordFreshness = {
+        source: 'cached-drift-ok',
+        driftMetres: Math.round(drift)
+      };
+      _freshHomeCoordMemoryCache.set(canonical, {
+        coord: storedCoord,
+        hash: freshHash,
+        timestamp: Date.now()
+      });
+      const updatedHome = { ...home, lat: storedCoord.lat, lon: storedCoord.lon, _addressHash: freshHash };
+      const updated = { ...kvPrefs, locations: { ...(kvPrefs.locations || {}), home: updatedHome } };
+      setPreferences(updated).catch(() => {});
+      return { kvPrefs: updated, home: updatedHome };
+    }
+    // Drift exceeds jitter threshold — corrective overwrite
+    diagOut.homeCoordFreshness = {
+      source: 'geocode-drift-corrected',
+      driftMetres: Math.round(drift)
+    };
+  } else {
+    diagOut.homeCoordFreshness = { source: 'geocode-first' };
+  }
+
+  const freshCoord = { lat: Number(fresh.lat), lon: Number(fresh.lon) };
+  _freshHomeCoordMemoryCache.set(canonical, {
+    coord: freshCoord,
+    hash: freshHash,
+    timestamp: Date.now()
+  });
+  const updatedHome = { ...(home || {}), address, lat: freshCoord.lat, lon: freshCoord.lon, _addressHash: freshHash };
+  const updated = { ...kvPrefs, locations: { ...(kvPrefs.locations || {}), home: updatedHome } };
+  setPreferences(updated).catch(() => {});
+  return { kvPrefs: updated, home: updatedHome };
+}
+
 /**
  * Initialize the Smart Journey Engine with KV preferences
  * Per Zero-Config: preferences come from Redis (synced from Setup Wizard)
  */
-async function getEngine() {
+async function getEngine(freshnessDiag) {
   // Load preferences from KV storage
-  const kvPrefs = await getPreferences();
+  let kvPrefs = await getPreferences();
+  // v5.9.8 (DD1 + DD4): verify the stored home coord still matches the
+  // stored address via a freshness check keyed by an address hash. See the
+  // block comment near ensureFreshHomeCoords for the full rationale.
+  try {
+    const result = await ensureFreshHomeCoords(kvPrefs, freshnessDiag);
+    kvPrefs = result.kvPrefs;
+  } catch (_e) {
+    // Non-fatal — proceed with whatever kvPrefs we have
+  }
   const state = await getUserState();
   const transitKey = await getTransitApiKey();
 
@@ -2406,9 +2606,13 @@ export default async function handler(req, res) {
 
     // Initialize engine and get route (need state before time formatting)
     // Issue 1: Wrap engine invocation in try/catch to prevent crash on tight constraints
+    // v5.9.8 (DD1 + DD4): pass a freshness diagnostic object into getEngine
+    // so the home coord drift-check source is captured and later surfaced
+    // on `_liveDataDiag.homeCoordFreshness`.
     let engine, route, locations, config;
+    const homeCoordFreshnessDiag = {};
     try {
-      engine = await getEngine();
+      engine = await getEngine(homeCoordFreshnessDiag);
       route = engine.getSelectedRoute();
       locations = engine.getLocations();
       config = engine.journeyConfig;
@@ -2997,11 +3201,34 @@ export default async function handler(req, res) {
       }
     }
 
-    // V5.5.2: Use tram stop's actual coordinates for coord-proximity search centre.
-    // homeCoords (line 2246) may be 500m+ from the boarding stop when the user
-    // walks to a distant tram stop. Coord-proximity's 300m radius from home misses
-    // stops near the actual boarding location. The stop's own coordinates are accurate.
+    // V5.5.2 + v5.9.8 (DD2): Use the locked tram stop's actual coordinates
+    // for the cascade target-coord comparison. The stored home coord may be
+    // 100+ m from the boarding stop when the user walks to a tram stop that
+    // is not the nearest-by-absolute-distance, so the identity-tier 40 m
+    // radius misses every feed stop if the cascade target is left at
+    // homeCoords. The stop's own coordinates from the static dataset are
+    // accurate. The v5.9.8 DD2 hardening adds:
+    //   1. Structured telemetry on every path so the admin panel and
+    //      post-deploy verification can distinguish "lookup succeeded" from
+    //      "lookup silently failed and we kept homeCoords".
+    //   2. A nearest-stop-helper fallback (v5.9.6 BB1's
+    //      findNearestTramStopNearCoords) when the exact-id dataset lookup
+    //      fails — the target then becomes the coord of the nearest tram
+    //      stop to the fresh-corrected home coord, which is a better
+    //      approximation than homeCoords for the cascade comparison.
+    //   3. A last-resort fallback that preserves existing behaviour (use
+    //      homeCoords) while emitting a distinct telemetry reason so the
+    //      difference between "we tried" and "we didn't try" is visible.
+    const tramStopCoordOverrideDiag = {
+      attempted: false,
+      tramStopId: tramStopId ? String(tramStopId) : null,
+      resolved: false,
+      fallbackUsed: null,
+      resolvedLat: null,
+      resolvedLon: null
+    };
     if (tramStopId && VIC_TRAM_STOPS_WITH_COORDS) {
+      tramStopCoordOverrideDiag.attempted = true;
       const tid = String(tramStopId);
       const tramStopRef = VIC_TRAM_STOPS_WITH_COORDS.find(s => {
         const sid = String(s.id);
@@ -3010,6 +3237,32 @@ export default async function handler(req, res) {
       if (tramStopRef) {
         tramApiOptions.lat = tramStopRef.lat;
         tramApiOptions.lon = tramStopRef.lon;
+        tramStopCoordOverrideDiag.resolved = true;
+        tramStopCoordOverrideDiag.resolvedLat = Number(tramStopRef.lat.toFixed(6));
+        tramStopCoordOverrideDiag.resolvedLon = Number(tramStopRef.lon.toFixed(6));
+      } else if (homeCoords?.lat && homeCoords?.lon) {
+        // Exact-id lookup failed. Fall back to nearest-tram-stop-by-coord
+        // from the (fresh-corrected) home coord so the cascade target is at
+        // least on a real tram stop rather than an arbitrary residential
+        // coordinate.
+        try {
+          const nearby = findNearestTramStopNearCoords(homeCoords.lat, homeCoords.lon, { radiusMeters: 1000 });
+          if (nearby?.lat && nearby?.lon) {
+            tramApiOptions.lat = nearby.lat;
+            tramApiOptions.lon = nearby.lon;
+            tramStopCoordOverrideDiag.fallbackUsed = 'nearest-stop-helper';
+            tramStopCoordOverrideDiag.resolvedLat = Number(nearby.lat.toFixed(6));
+            tramStopCoordOverrideDiag.resolvedLon = Number(nearby.lon.toFixed(6));
+          } else {
+            tramStopCoordOverrideDiag.fallbackUsed = 'home-coords-last-resort';
+            tramStopCoordOverrideDiag.resolvedLat = Number(homeCoords.lat.toFixed(6));
+            tramStopCoordOverrideDiag.resolvedLon = Number(homeCoords.lon.toFixed(6));
+          }
+        } catch (_e) {
+          tramStopCoordOverrideDiag.fallbackUsed = 'home-coords-last-resort';
+        }
+      } else {
+        tramStopCoordOverrideDiag.fallbackUsed = 'no-home-coords-available';
       }
     }
 
@@ -3874,14 +4127,30 @@ export default async function handler(req, res) {
         tramError: trams?._feedInfo?.error || null,
         busError: buses?._feedInfo?.error || null,
         // v5.9.0 (T7 / B9): Expose the raw home coords and top-3 candidate
-        // stations (with computed distances) so drift between what the user
-        // expects and what findNearestStops returns is immediately visible.
-        // The founder previously saw Hawksburn picked over South Yarra for
-        // an address where SYR is ~5× closer — this field makes the cause
-        // reproducible and independently verifiable from the admin panel.
+        // stations (with computed distances) so drift between what the
+        // nearest-stop comparison actually returns and what an independent
+        // reviewer would expect is immediately visible from the admin
+        // panel diagnostics. This field has previously exposed cases where
+        // a closer station was picked over an inner suburban alternative
+        // for a configured home address, making the cause reproducible and
+        // independently verifiable without re-running the engine.
         homeCoords: (locations?.home?.lat && locations?.home?.lon)
           ? { lat: Number(locations.home.lat.toFixed(6)), lon: Number(locations.home.lon.toFixed(6)) }
           : null,
+        // v5.9.8 (DD1 + DD4): home coordinate freshness verdict. See
+        // ensureFreshHomeCoords() for the full semantics of the possible
+        // `source` values. This field is the primary evidence a deployment
+        // verification pass reads to confirm DD1 ran on the request and
+        // which code path (cache hit, drift-corrected overwrite, vendor
+        // misresolve rejection, timeout fallback) was taken.
+        homeCoordFreshness: homeCoordFreshnessDiag.homeCoordFreshness || { source: 'not-run' },
+        // v5.9.8 (DD2): tram stop coord override result. See the hardening
+        // block near the cascade call site. The `resolved` flag is true
+        // only when the exact dataset lookup succeeded; `fallbackUsed`
+        // distinguishes between nearest-stop-helper, home-coord last-resort,
+        // and no-home-coords cases so any future 0-match cascade failure
+        // is immediately diagnosable from the admin panel.
+        tramStopCoordOverride: (typeof tramStopCoordOverrideDiag !== 'undefined') ? tramStopCoordOverrideDiag : { attempted: false },
         nearestTrainCandidates: (locations?.home?.lat && locations?.home?.lon)
           ? (findNearestStopsMultiple(locations.home.lat, locations.home.lon, { count: 3 }).train || [])
               .map(s => ({ id: s.id, name: s.name, distanceM: s.distance }))

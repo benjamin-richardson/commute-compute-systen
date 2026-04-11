@@ -307,13 +307,24 @@ export function findNearestTramStopNearCoords(lat, lon, options = {}) {
 export function findNearestStops(lat, lon, options = {}) {
   const radius = options.radiusMeters || 1500;
   const result = {};
+  // v5.9.8 (DD3): collect all train candidates within the radius so the
+  // winning margin can be surfaced in diagnostics. Purely observability —
+  // the actual min-distance selection is unchanged and lives in the loop
+  // below. A 27 m margin between two nearby stations is catastrophically
+  // wrong when the input coord itself is drifting; exposing the margin
+  // lets the admin panel and verification swarm spot such flips before
+  // they affect routing decisions.
+  const _trainCandidates = [];
 
   // Train: search VIC_METRO_STATIONS (now with coords)
   for (const [code, station] of Object.entries(VIC_METRO_STATIONS)) {
     if (!station.lat || !station.lon) continue;
     const dist = haversine(lat, lon, station.lat, station.lon);
-    if (dist <= radius && (!result.train || dist < result.train.distance)) {
-      result.train = { id: code, name: cleanStopName(station.name), lat: station.lat, lon: station.lon, distance: dist, platforms: station.platforms };
+    if (dist <= radius) {
+      _trainCandidates.push({ id: code, name: cleanStopName(station.name), distance: dist });
+      if (!result.train || dist < result.train.distance) {
+        result.train = { id: code, name: cleanStopName(station.name), lat: station.lat, lon: station.lon, distance: dist, platforms: station.platforms };
+      }
     }
   }
 
@@ -346,6 +357,27 @@ export function findNearestStops(lat, lon, options = {}) {
     if (dist <= radius && (!result.bus || dist < result.bus.distance)) {
       result.bus = { id: stop.id, name: cleanStopName(stop.name), lat: stop.lat, lon: stop.lon, distance: dist };
     }
+  }
+
+  // v5.9.8 (DD3): pure-observability debug block — winning margin between
+  // the top train candidate and the second-nearest. A small margin combined
+  // with a large input-coord drift (see DD1/DD2) is the fingerprint of the
+  // v5.9.7-era bug where a corrupt stored home coord flipped the preferred
+  // station. Diagnostic only; no routing decision reads this field.
+  if (_trainCandidates.length > 0) {
+    const sorted = _trainCandidates.slice().sort((a, b) => a.distance - b.distance);
+    const top = sorted[0];
+    const second = sorted[1] || null;
+    result._debug = {
+      train: {
+        winnerId: top.id,
+        winnerDistanceM: Math.round(top.distance),
+        secondId: second?.id || null,
+        secondDistanceM: second ? Math.round(second.distance) : null,
+        marginM: second ? Math.round(second.distance - top.distance) : null,
+        candidateCount: _trainCandidates.length
+      }
+    };
   }
 
   return result;

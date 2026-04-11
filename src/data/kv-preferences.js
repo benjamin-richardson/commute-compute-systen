@@ -66,7 +66,23 @@ const KEYS = {
   // preference is therefore suspect. On first v5.9.6+ request, clear the
   // two train preference keys and set this flag. The v5.9.6 BB3 gate
   // prevents recurrence. Symmetric with v5.9.4 Z3 but for train keys.
-  V596_MIGRATION_DONE: 'cc:v596_migration_done'
+  V596_MIGRATION_DONE: 'cc:v596_migration_done',
+  // v5.9.8 (DD4): one-off migration flag for the home coordinate drift
+  // repair. Pre-v5.9.8 code paths persisted `locations.home.lat` and
+  // `locations.home.lon` without validating them against a fresh geocode
+  // of `locations.home.address`. Any drift between the stored coord and
+  // the address the geocoder actually resolves (from Setup Wizard write
+  // vs. later admin panel edit, geocoder vendor drift, manual pin drag,
+  // or geocoder-tier fallback between configuration and read) poisons
+  // every downstream consumer: the nearest-stop finder picks the wrong
+  // boarding station, the tram cascade's coord-identity tier compares
+  // feed stops against the wrong target, and walk-leg distances are
+  // computed from the wrong origin. On first v5.9.8+ request, re-geocode
+  // `locations.home.address` (if present) and overwrite the stored
+  // lat/lon with the fresh values, then set this flag so the wipe runs
+  // exactly once. The v5.9.8 DD1 per-request drift check is a defensive
+  // safety net that catches any future drift after the migration.
+  V598_HOME_COORD_MIGRATION_DONE: 'cc:v598_home_coord_migration_done'
 };
 
 // In-memory fallback for local development (no KV configured)
@@ -648,6 +664,27 @@ export async function setV596MigrationDone() {
 }
 
 /**
+ * v5.9.8 (DD4): Check whether the one-off home coordinate migration has
+ * run. The migration re-geocodes `locations.home.address` on first
+ * v5.9.8+ request and overwrites the stored lat/lon with the fresh
+ * geocoder result, repairing any drift that accumulated in pre-v5.9.8
+ * code paths. See KEYS.V598_HOME_COORD_MIGRATION_DONE for the full
+ * rationale.
+ * @returns {Promise<boolean>}
+ */
+export async function getV598HomeCoordMigrationDone() {
+  return (await get(KEYS.V598_HOME_COORD_MIGRATION_DONE)) === true;
+}
+
+/**
+ * v5.9.8 (DD4): Mark the one-off home coordinate migration as done.
+ * @returns {Promise<boolean>}
+ */
+export async function setV598HomeCoordMigrationDone() {
+  return await set(KEYS.V598_HOME_COORD_MIGRATION_DONE, true);
+}
+
+/**
  * Set the ordered list of preferred tram route numbers.
  * @param {string[]|null} routes - ordered route numbers, or null to clear
  * @returns {Promise<boolean>}
@@ -689,5 +726,7 @@ export default {
   setV594MigrationDone,
   getV596MigrationDone,
   setV596MigrationDone,
+  getV598HomeCoordMigrationDone,
+  setV598HomeCoordMigrationDone,
   KEYS
 };
