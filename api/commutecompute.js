@@ -2980,7 +2980,12 @@ export default async function handler(req, res) {
       //   P4: Frequency-detected among detectedTramRoutes (any source).
       //   P5: Engine-planned route if live data present.
       //   P6: Feed-majority last resort.
-      const STOP_LEVEL_SOURCES = new Set(['gtfs-rt', 'gtfs-rt-route', 'gtfs-rt-broad']);
+      // v5.9.2 (X4): coord-identity is a high-confidence stop-level source
+      // because a 15 m coordinate match is deterministic "same physical stop,
+      // different feed ID". Added to the stop-level set alongside the exact-id
+      // and lenient-scan sources. Coord-proximity (300 m) remains EXCLUDED
+      // because its 300 m radius catches parallel-street routes.
+      const STOP_LEVEL_SOURCES = new Set(['gtfs-rt', 'gtfs-rt-scan', 'gtfs-rt-route', 'gtfs-rt-broad', 'gtfs-rt-coord-identity']);
       const hasLiveForRoute = (rn) => trams.some(t => t.isLive && t.routeNumber?.toString() === rn.toString());
       const hasStopLevelForRoute = (rn) => trams.some(t =>
         t.isLive &&
@@ -3605,14 +3610,50 @@ export default async function handler(req, res) {
           : null,
         preferredTrainLine: preferredTrainLine || null,
         tramSelectionBranch: null, // populated by T2 audit line via setDeviceStatus
-        // v5.9.1 (U7 / CR-4): 'stop-level' means at least one route in the
-        // feed had a stop_time_update entry for the configured tram stop,
-        // so route selection used direct evidence. 'coord-proximity-only'
-        // means every match was from the 300m proximity fallback, which
-        // may include routes that do not actually serve the configured
-        // stop. The admin panel should surface a warning in the latter
-        // state to help users diagnose stale route identification.
-        tramRouteSelectionConfidence: null, // populated by U7 structured log
+        // v5.9.2 (X5): derive tramRouteSelectionConfidence from the actual
+        // match tier that returned the selected route's departures, read
+        // directly from the live trams array. This replaces the v5.9.1
+        // placeholder that was populated via setDeviceStatus.
+        //
+        // Confidence ladder (high → low):
+        //   exact-stop-id   — source 'gtfs-rt'
+        //   lenient-scan    — source 'gtfs-rt-scan'
+        //   coord-identity  — source 'gtfs-rt-coord-identity' (v5.9.2 NEW)
+        //   route-level     — source 'gtfs-rt-route'
+        //   coord-proximity-only — source 'gtfs-rt-coord' (LOW confidence,
+        //                         300 m radius may pick wrong route)
+        //
+        // When there are no live trams, confidence is null.
+        tramRouteSelectionConfidence: (() => {
+          const liveTrams = (trams || []).filter(t => t.isLive);
+          if (liveTrams.length === 0) return null;
+          const sources = new Set(liveTrams.map(t => t.source));
+          if (sources.has('gtfs-rt')) return 'exact-stop-id';
+          if (sources.has('gtfs-rt-scan')) return 'lenient-scan';
+          if (sources.has('gtfs-rt-coord-identity')) return 'coord-identity';
+          if (sources.has('gtfs-rt-route')) return 'route-level';
+          if (sources.has('gtfs-rt-coord')) return 'coord-proximity-only';
+          return null;
+        })(),
+        // v5.9.2 (X5): Which cascade tier the tram feed actually used.
+        // Reads directly from the _feedInfo.matchMethod emitted by
+        // getDepartures. Never null when tram data is present.
+        tramMatchTier: trams?._feedInfo?.matchMethod || null,
+        // v5.9.2 (X5): Empirical list of feed stop IDs that resolved to
+        // static coordinates within the identity radius (15 m). Proves
+        // which feed IDs actually reference the user's physical stop —
+        // observable data, not a hardcoded mapping. Useful for diagnosis
+        // and cross-reference against TramTracker.
+        tramFeedStopIdsResolved: (() => {
+          const cascade = trams?._feedInfo?.cascadeAttempts || [];
+          const identity = cascade.find(a => a.tier === 'coord-identity');
+          return identity?.feedStopIdsResolved || [];
+        })(),
+        tramIdentityRadiusMetresUsed: (() => {
+          const cascade = trams?._feedInfo?.cascadeAttempts || [];
+          const identity = cascade.find(a => a.tier === 'coord-identity');
+          return identity?.radiusMetres ?? null;
+        })(),
         // Feed staleness: seconds since GTFS-RT data was fetched
         feed_age_seconds: Math.round((now.getTime() - (trains?._feedInfo?.fetchTime || trams?._feedInfo?.fetchTime || now.getTime())) / 1000)
       },

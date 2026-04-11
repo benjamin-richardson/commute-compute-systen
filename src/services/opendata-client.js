@@ -451,85 +451,110 @@ export async function getDepartures(stopId, routeType, options = {}) {
       cascadeAttempts.push({ tier: 'alt-stop-id', tried: true, altsTried: options.altStopIds.length, matched: altMatches.length > 0 ? altMatches : null, found: departures.length });
     }
 
-    // V16.0: For trams, coordinate-proximity runs BEFORE route-level.
-    // VIC tram GTFS-RT feeds use different stop IDs than static GTFS (known issue).
-    // Route-level's median-stop heuristic estimates departure at a mid-route stop,
-    // producing times 10-20 min off (e.g. 25 min when actual is 7 min). Coordinate-
-    // proximity uses actual stop coordinates for accurate departure times and must
-    // run first so the inaccurate median heuristic doesn't block it.
-    // V5.6.6: Guard changed from === 0 to < 3: when Tier 1 finds 1-2 results (e.g. a
-    // just-departed tram), coord-proximity supplements with direction-filtered upcoming
-    // departures. When Tier 1 found 0, coord is still the primary source (behaviour
-    // unchanged). When Tier 1 found >= 3, coord is still skipped (behaviour unchanged).
-    if (departures.length < 3 && feedEntityCount > 0 && mode === 'tram') {
-      const coordDepartures = processCoordinateProximitySearch(feed, stopId, routeType, state, options.routeNumber || null, options.lat || null, options.lon || null, options.destLat || null, options.destLon || null);
-      cascadeAttempts.push({ tier: 'coord-proximity', tried: true, found: coordDepartures.length });
-      if (coordDepartures.length > 0) {
-        if (departures.length === 0) {
-          // Primary coord result — push all directly
-          coordDepartures.forEach(d => departures.push(d));
-        } else {
-          // Supplement sparse Tier 1 results — dedup merge (180s window).
-          // Coord-proximity estimates are derived from averaging adjacent stop times
-          // and inherently have 2-4 min drift. Use a 3-minute dedup window so coord
-          // departures that approximate an existing stop-level match are dropped.
-          for (const cd of coordDepartures) {
-            if (!departures.some(d => Math.abs(d.departureTimeMs - cd.departureTimeMs) < 180000)) {
-              departures.push(cd);
-            }
-          }
-        }
-      }
-    }
+    // v5.9.2 (X2): Identity-first cascade reorganisation.
+    // The old cascade ran coord-proximity (300 m fuzzy) before all-trips-scan,
+    // short-circuiting on 3+ results. That produced hits from parallel routes
+    // because coord-proximity returns ANY tram within 300 m regardless of route.
+    //
+    // New order for trams:
+    //   T1: exact stop-id match (processGtfsRtDepartures) — already above
+    //   T2: alt stop IDs (processGtfsRtDepartures via altStopIds) — already above
+    //   T3: all-trips lenient-numeric scan (processAllTripsStopSearch) — moved HERE
+    //   T4: coord-identity match (processCoordIdentityMatch, 15 m) — NEW
+    //   T5: route-level fallback (processRouteLevelDepartures) — when routeNumber known
+    //   T6: coord-proximity 300 m — LAST RESORT, only when T1-T5 all empty
+    //
+    // Source hierarchy (high → low confidence):
+    //   gtfs-rt               (exact stop-id match)
+    //   gtfs-rt-scan          (lenient trailing-numeric)
+    //   gtfs-rt-coord-identity (NEW — static coords within 15 m of target)
+    //   gtfs-rt-route         (route-level median heuristic)
+    //   gtfs-rt-coord         (300 m proximity, LOW confidence)
 
-    // V5.5.1: When coord-proximity found partial results (< 3 departures), also run
-    // all-trips-scan and merge. Coord-proximity and all-trips-scan use complementary
-    // matching: coord-proximity matches feed stop IDs → static coordinates (trailing-
-    // numeric), while all-trips-scan matches the user's stop ID → feed trip stop lists
-    // (lenient trailing-digit). Merging captures trips that one tier missed.
-    if (departures.length > 0 && departures.length < 3 && mode === 'tram' && feedEntityCount > 0) {
+    // T3: All-trips scan with lenient trailing-numeric matching.
+    // Runs for ALL modes (not just trams). Produces stop-level accuracy.
+    if (departures.length === 0 && feedEntityCount > 0) {
       const scanDepartures = processAllTripsStopSearch(feed, stopId, routeType, state);
+      cascadeAttempts.push({ tier: 'all-trips-scan', tried: true, found: scanDepartures.length });
       if (scanDepartures.length > 0) {
-        let merged = 0;
-        for (const sd of scanDepartures) {
-          if (!departures.some(d => Math.abs(d.departureTimeMs - sd.departureTimeMs) < 60000)) {
-            departures.push(sd);
-            merged++;
-          }
-        }
-        if (merged > 0) {
-          // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
-        }
-        cascadeAttempts.push({ tier: 'coord+scan-merge', tried: true, found: scanDepartures.length, merged });
+        scanDepartures.forEach(d => departures.push(d));
       }
     }
 
-    // V15.0: Route-level fallback when stop-level match fails.
+    // T4: Coord-identity match (trams only, 15 m tight radius).
+    // Bridges the feed/static stop-id namespace gap by comparing static
+    // coordinates. A feed stop whose static coords are within 15 m of the
+    // target IS the target stop, just with a different ID — so its tripUpdates
+    // are authoritative matches. This is how CC resolves Route 58 at
+    // stop 18705 when the feed uses IDs that don't match the static entries.
+    //
+    // Runs regardless of previous tiers' findings because coord-identity is
+    // COMPLEMENTARY to T1/T3 — different feeds may use different ID formats
+    // and we want to catch trips that slipped through both. Dedup by trip ID
+    // so the same tram is never counted twice.
+    if (feedEntityCount > 0 && mode === 'tram') {
+      const coordsForStop = options.lat && options.lon
+        ? { lat: options.lat, lon: options.lon }
+        : lookupTramStop(String(stopId));
+      if (coordsForStop?.lat && coordsForStop?.lon) {
+        const identityResult = processCoordIdentityMatch(
+          feed,
+          coordsForStop.lat,
+          coordsForStop.lon,
+          routeType,
+          {
+            identityRadiusMetres: options.identityRadiusMetres ?? 15,
+            targetRouteNumber: options.routeNumber || null
+          }
+        );
+        cascadeAttempts.push({
+          tier: 'coord-identity',
+          tried: true,
+          found: identityResult.departures.length,
+          feedStopIdsResolved: identityResult.feedStopIdsResolved,
+          matchedTripCount: identityResult.matchedTripCount,
+          radiusMetres: options.identityRadiusMetres ?? 15
+        });
+        // Merge into departures with trip-id dedup (identity results may
+        // overlap with T1/T3 matches from the same tram).
+        const seenTripIds = new Set(departures.map(d => d.tripId).filter(Boolean));
+        for (const d of identityResult.departures) {
+          if (d.tripId && seenTripIds.has(d.tripId)) continue;
+          if (d.tripId) seenTripIds.add(d.tripId);
+          departures.push(d);
+        }
+      }
+    }
+
+    // T5: Route-level fallback when stop-level / scan / identity all failed.
     // When the GTFS-RT feed has entities but none match the stop ID, search by
     // route number or line code. Works for all modes (tram, bus, train).
-    // For trams, this only runs if coordinate-proximity (above) found nothing.
     if (departures.length === 0 && feedEntityCount > 0 && (options.routeNumber || options.lineCode)) {
       const routeFallbackDepartures = processRouteLevelDepartures(
         feed, stopId, options.routeNumber, routeType, options.lineCode, state
       );
       cascadeAttempts.push({ tier: 'route-level', tried: true, found: routeFallbackDepartures.length });
       if (routeFallbackDepartures.length > 0) {
-        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
-        // Copy results to departures array (preserving array identity for _feedInfo)
         routeFallbackDepartures.forEach(d => departures.push(d));
       }
     }
 
-    // All-trips scan — searches ALL trips for the exact stop ID with lenient matching.
-    // Produces accurate stop-level departure times (unlike broad fallback's heuristic).
-    // Now runs for ALL modes including metro — previously excluded metro, causing trains
-    // to fall through to broad fallback's inaccurate heuristic.
-    if (departures.length === 0 && feedEntityCount > 0) {
-      const scanDepartures = processAllTripsStopSearch(feed, stopId, routeType, state);
-      cascadeAttempts.push({ tier: 'all-trips-scan', tried: true, found: scanDepartures.length });
-      if (scanDepartures.length > 0) {
-        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
-        scanDepartures.forEach(d => departures.push(d));
+    // T6: Coord-proximity 300 m — LAST RESORT.
+    // Only fires when every identity-based tier (T1-T5) returned nothing.
+    // This means either the configured stop is unknown to the static dataset
+    // or the feed uses completely non-resolvable ID formats. The 300 m radius
+    // may pull in routes from parallel streets — a warning is surfaced in
+    // _liveDataDiag.tramRouteSelectionConfidence when this tier is the source.
+    if (departures.length === 0 && feedEntityCount > 0 && mode === 'tram') {
+      const coordDepartures = processCoordinateProximitySearch(
+        feed, stopId, routeType, state,
+        options.routeNumber || null,
+        options.lat || null, options.lon || null,
+        options.destLat || null, options.destLon || null
+      );
+      cascadeAttempts.push({ tier: 'coord-proximity', tried: true, found: coordDepartures.length });
+      if (coordDepartures.length > 0) {
+        coordDepartures.forEach(d => departures.push(d));
       }
     }
 
@@ -539,7 +564,6 @@ export async function getDepartures(stopId, routeType, options = {}) {
       const broadDepartures = processAnyRouteDepartures(feed, stopId);
       cascadeAttempts.push({ tier: 'broad-fallback', tried: true, found: broadDepartures.length });
       if (broadDepartures.length > 0) {
-        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
         broadDepartures.forEach(d => departures.push(d));
       }
     }
@@ -559,11 +583,14 @@ export async function getDepartures(stopId, routeType, options = {}) {
       mode,
       state,
       cascadeAttempts,
-      matchMethod: departures.length > 0 && departures[0]?.source === 'gtfs-rt-coord'
-        ? 'coord-proximity' : departures.length > 0 && departures[0]?.source === 'gtfs-rt-scan'
-        ? 'all-trips-scan' : departures.length > 0 && departures[0]?.source === 'gtfs-rt-route'
-        ? 'route-level' : departures.length > 0 && departures[0]?.source === 'gtfs-rt-broad'
-        ? 'broad-fallback' : departures.length > 0 ? 'stop-level' : 'none'
+      matchMethod: departures.length === 0
+        ? 'none'
+        : departures[0]?.source === 'gtfs-rt-coord-identity' ? 'coord-identity'
+        : departures[0]?.source === 'gtfs-rt-coord' ? 'coord-proximity'
+        : departures[0]?.source === 'gtfs-rt-scan' ? 'all-trips-scan'
+        : departures[0]?.source === 'gtfs-rt-route' ? 'route-level'
+        : departures[0]?.source === 'gtfs-rt-broad' ? 'broad-fallback'
+        : 'stop-level'
     };
 
     if (departures.length === 0) {
@@ -917,25 +944,142 @@ function processAllTripsStopSearch(feed, stopId, routeType, state = 'VIC') {
  * @param {string|null} targetRouteNumber - If set, only match trips on this route
  * @returns {Array} - Departure objects from coordinate-matched trips
  */
+// v5.9.2 (X1): Module-level tram stop lookup extracted from
+// processCoordinateProximitySearch so it can be shared with the new
+// processCoordIdentityMatch function. Memoised once per module load.
+// GTFS-RT tram feeds use prefixed IDs (e.g. "aus:vic:tram-1567") while
+// VIC_TRAM_STOPS_WITH_COORDS uses bare numerics ("1567"). Exact === match
+// always fails. Map by both exact ID and trailing numeric for prefix tolerance.
+const _tramStopByIdCache = (() => {
+  const map = {};
+  for (const s of VIC_TRAM_STOPS_WITH_COORDS) {
+    map[s.id] = s;
+  }
+  return map;
+})();
+
+function lookupTramStop(idStr) {
+  if (_tramStopByIdCache[idStr]) return _tramStopByIdCache[idStr];
+  const numeric = String(idStr).match(/(\d+)$/)?.[1];
+  if (numeric && _tramStopByIdCache[numeric]) return _tramStopByIdCache[numeric];
+  return null;
+}
+
+/**
+ * v5.9.2 (X1): processCoordIdentityMatch — architectural bridge for the
+ * feed/static stop-id namespace mismatch.
+ *
+ * This function answers the question "which tripUpdates in the current feed
+ * actually touch the user's physical stop" WITHOUT relying on exact stop-id
+ * equality. It does so by looking up each feed stop id's STATIC coordinates
+ * and comparing them against the target stop's coordinates with a TIGHT
+ * radius (default 15 metres). 15 m is chosen deterministically: tram
+ * platforms are typically <10 m wide, inbound/outbound directional pairs
+ * sit within 5-15 m of each other, and the next-nearest stop is always
+ * >30 m away. So a match within 15 m means "same physical stop, just a
+ * different ID format in the feed".
+ *
+ * This replaces the coord-proximity 300 m fuzzy search as the primary
+ * identity-resolution mechanism. The 300 m search remains as a last-resort
+ * tier for genuinely unknown stops outside the static dataset.
+ *
+ * @param {Object} feed - Decoded GTFS-RT FeedMessage
+ * @param {number} targetLat - User's configured tram stop latitude
+ * @param {number} targetLon - User's configured tram stop longitude
+ * @param {number} routeType - 1 for tram (other modes not yet supported)
+ * @param {Object} options - { identityRadiusMetres=15, targetRouteNumber=null, state='VIC' }
+ * @returns {{ departures: Array, feedStopIdsResolved: Array<string>, matchedTripCount: number }}
+ */
+export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType = 1, options = {}) {
+  const nowMs = getNowMs();
+  const result = {
+    departures: [],
+    feedStopIdsResolved: [],
+    matchedTripCount: 0
+  };
+  if (!feed?.entity || routeType !== 1) return result;
+  if (targetLat == null || targetLon == null) return result;
+
+  const radiusMetres = options.identityRadiusMetres ?? 15;
+  const targetRouteNumber = options.targetRouteNumber || null;
+  const feedStopIdsResolvedSet = new Set();
+
+  for (const entity of feed.entity) {
+    const tripUpdate = entity.tripUpdate;
+    if (!tripUpdate?.stopTimeUpdate?.length) continue;
+
+    // Optional route filter — applied BEFORE the expensive coord scan
+    if (targetRouteNumber) {
+      const tripRoute = getRouteNumber(tripUpdate.trip?.routeId);
+      if (tripRoute && normalizeRouteNumber(tripRoute) !== normalizeRouteNumber(targetRouteNumber)) continue;
+    }
+
+    // Scan the trip's stop sequence for a stop whose static coordinates
+    // are within the tight identity radius of the target. First match wins.
+    let matchedStu = null;
+    let matchedFeedStopId = null;
+    let matchedDist = Infinity;
+    for (const stu of tripUpdate.stopTimeUpdate) {
+      const feedStopId = String(stu.stopId || '');
+      if (!feedStopId) continue;
+      const coords = lookupTramStop(feedStopId);
+      if (!coords?.lat || !coords?.lon) continue;
+      const dist = haversine(targetLat, targetLon, coords.lat, coords.lon);
+      if (dist <= radiusMetres && dist < matchedDist) {
+        matchedStu = stu;
+        matchedFeedStopId = feedStopId;
+        matchedDist = dist;
+      }
+    }
+    if (!matchedStu) continue;
+
+    const depTime = matchedStu.departure?.time || matchedStu.arrival?.time;
+    if (!depTime) continue;
+    const depMs = (depTime.low || depTime) * 1000;
+    const mins = Math.round((depMs - nowMs) / 60000);
+    if (mins <= 0 || mins > 120) continue; // v5.9.1 past-departure rule
+
+    feedStopIdsResolvedSet.add(matchedFeedStopId);
+    result.matchedTripCount++;
+
+    const routeId = tripUpdate.trip?.routeId;
+    const tripHeadsign = tripUpdate.trip?.tripHeadsign || '';
+    const delay = matchedStu.departure?.delay || matchedStu.arrival?.delay || 0;
+
+    result.departures.push({
+      minutes: Math.max(0, mins),
+      departureTimeMs: depMs,
+      destination: tripHeadsign || '', // v5.9.1 U8: empty when no headsign — formatter falls back to 'City'
+      headsign: tripHeadsign || null,
+      lineName: getLineName(routeId),
+      routeNumber: getRouteNumber(routeId) || null,
+      routeId,
+      tripId: tripUpdate.trip?.tripId,
+      isCitybound: false,
+      delay: Math.round(delay / 60),
+      isDelayed: delay > 60,
+      isLive: true,
+      source: 'gtfs-rt-coord-identity', // v5.9.2 (X1): new high-confidence source
+      stopIdResolved: matchedFeedStopId,
+      _identityDistM: Math.round(matchedDist * 10) / 10
+    });
+  }
+
+  // Sort by soonest departure
+  result.departures.sort((a, b) => a.minutes - b.minutes);
+  result.feedStopIdsResolved = Array.from(feedStopIdsResolvedSet);
+
+  // Cap at 10 (same as other tiers)
+  result.departures = result.departures.slice(0, 10);
+  return result;
+}
+
 function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC', targetRouteNumber = null, fallbackLat = null, fallbackLon = null, destLat = null, destLon = null) {
   const nowMs = getNowMs();
   const departures = [];
   if (!feed?.entity || state !== 'VIC' || routeType !== 1) return departures;
 
-  // V5.4.9: Pre-compute lookup map for flexible stop ID matching.
-  // GTFS-RT tram feeds use prefixed IDs (e.g. "aus:vic:tram-1567") while
-  // VIC_TRAM_STOPS_WITH_COORDS uses bare numerics ("1567"). Exact === match
-  // always fails. Map by both exact ID and trailing numeric for prefix tolerance.
-  const tramStopById = {};
-  for (const s of VIC_TRAM_STOPS_WITH_COORDS) {
-    tramStopById[s.id] = s;
-  }
-  function lookupTramStop(idStr) {
-    if (tramStopById[idStr]) return tramStopById[idStr];
-    const numeric = idStr.match(/(\d+)$/)?.[1];
-    if (numeric && tramStopById[numeric]) return tramStopById[numeric];
-    return null;
-  }
+  // v5.9.2 (X1): lookupTramStop is now module-level (see above).
 
   // Find target stop coordinates from static GTFS data
   const stopIdStr = String(stopId);

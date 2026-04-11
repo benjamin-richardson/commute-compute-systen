@@ -2118,9 +2118,16 @@
                             <div>Train station: <span id="resolved-train-stop">—</span></div>
                             <div>Preferred train line: <span id="resolved-train-line">—</span></div>
                             <div>Tram stop: <span id="resolved-tram-stop">—</span></div>
-                            <div>Preferred tram route: <span id="resolved-tram-route">—</span></div>
+                            <div>Preferred tram route: <span id="resolved-tram-route">—</span> <span id="resolved-tram-confidence-badge" style="display: none; margin-left: 6px; font-size: 10px; padding: 2px 6px; border-radius: 3px; font-weight: 600;"></span></div>
                             <div>Bus stop: <span id="resolved-bus-stop">—</span></div>
                             <div>Detection source: <span id="resolved-detection-source">—</span></div>
+                            <div id="resolved-tram-match-tier-row" style="display: none;">Tram match tier: <span id="resolved-tram-match-tier">—</span></div>
+                            <div id="resolved-tram-feed-ids-row" style="display: none;">Feed stop IDs (15 m identity): <span id="resolved-tram-feed-ids">—</span></div>
+                        </div>
+                        <!-- v5.9.2 (X6): Low-confidence warning strip. Shown ONLY when
+                             tram route identification fell to coord-proximity-only. -->
+                        <div id="resolved-tram-low-confidence-warning" style="display: none; margin-top: 10px; padding: 10px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 6px; font-size: 11px; color: #fca5a5;">
+                            <strong>Low-confidence tram route</strong> — the live feed has no stop-level or 15 m coordinate-identity match for this stop. The selected route was chosen from trams passing within 300 m, which may include routes from parallel streets. Verify against <a href="https://transport.vic.gov.au/departures" target="_blank" rel="noopener" style="color: #fbbf24;">Transport Victoria</a> or <a href="https://www.tramtracker.com.au/" target="_blank" rel="noopener" style="color: #fbbf24;">TramTracker</a>.
                         </div>
                         <div id="resolved-candidates" style="margin-top: 10px; font-size: 11px; color: #94a3b8;"></div>
                     </div>
@@ -3310,7 +3317,7 @@
                     A fully self-hosted smart transit display system for Australian public transport. Each user deploys their own complete stack with zero external dependencies. Features device pairing via Redis for persistent configuration across serverless invocations.
                 </p>
                 <div style="display: flex; gap: 12px; flex-wrap: wrap;">
-                    <span id="cc-badge-system-version" style="padding: 6px 14px; background: rgba(79, 178, 142, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #4fb28e;">v5.9.1</span>
+                    <span id="cc-badge-system-version" style="padding: 6px 14px; background: rgba(79, 178, 142, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #4fb28e;">v5.9.2</span>
                     <span id="cc-badge-renderer-version" style="padding: 6px 14px; background: rgba(102, 126, 234, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #667eea;">CCDash&#8482; v3.2</span>
                     <span id="cc-badge-firmware-version" style="padding: 6px 14px; background: rgba(251, 191, 36, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #fbbf24;">CCFirm&#8482; CC-FW-8.1.0</span>
                     <span style="padding: 6px 14px; background: rgba(168, 85, 247, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #a855f7;">Redis</span>
@@ -3833,7 +3840,7 @@
                     </h3>
                     <div style="font-family: 'JetBrains Mono', monospace; font-size: 10px; background: rgba(0,0,0,0.3); padding: 16px; border-radius: 6px; overflow-x: auto;">
                         <pre style="margin: 0; color: #cbd5e1; line-height: 1.5;">
-                               <span style="color: #4fb28e;">COMMUTE COMPUTE SYSTEM ARCHITECTURE v5.9.1</span>
+                               <span style="color: #4fb28e;">COMMUTE COMPUTE SYSTEM ARCHITECTURE v5.9.2</span>
 
     <span style="color: #fbbf24;">USER SETUP</span>                        <span style="color: #a855f7;">PERSISTENT STORAGE</span>                    <span style="color: #667eea;">DEVICE</span>
         |                                      |                                   |
@@ -3987,7 +3994,7 @@
                 </div>
                 <div style="display: grid; gap: 10px; font-size: 13px; color: #cbd5e1; line-height: 1.6;">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                        <span style="padding: 3px 8px; background: rgba(79, 178, 142, 0.2); border-radius: 6px; font-size: 11px; font-weight: 600; color: #4fb28e;">v5.9.1</span>
+                        <span style="padding: 3px 8px; background: rgba(79, 178, 142, 0.2); border-radius: 6px; font-size: 11px; font-weight: 600; color: #4fb28e;">v5.9.2</span>
                         <strong>docs/ARCHITECTURE.md</strong> — Complete system architecture (20+ sections)
                     </div>
                     <div style="display: flex; align-items: center; gap: 8px;">
@@ -4052,7 +4059,7 @@
                     </div>
                     <div style="padding: 15px; background: rgba(236, 72, 153, 0.15); border-radius: 8px; text-align: center;">
                         <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px;">System Version</div>
-                        <div id="cc-grid-system-version" style="font-size: 20px; font-weight: 700; color: #ec4899;">v5.9.1</div>
+                        <div id="cc-grid-system-version" style="font-size: 20px; font-weight: 700; color: #ec4899;">v5.9.2</div>
                     </div>
                 </div>
 
@@ -7129,6 +7136,55 @@
             setText('resolved-tram-route', window.ccLatestRoutes?.preferredTramRoute || '—');
             setText('resolved-bus-stop', diag.busStopId || '—');
             setText('resolved-detection-source', diag.stopDetectionSource || '—');
+
+            // v5.9.2 (X6): tram route selection confidence badge + low-confidence warning
+            const confidence = diag.tramRouteSelectionConfidence;
+            const badgeEl = document.getElementById('resolved-tram-confidence-badge');
+            const warningEl = document.getElementById('resolved-tram-low-confidence-warning');
+            if (badgeEl) {
+                if (confidence) {
+                    badgeEl.style.display = 'inline-block';
+                    const confLabels = {
+                        'exact-stop-id':        { label: 'EXACT',    bg: '#065f46', fg: '#d1fae5' },
+                        'lenient-scan':         { label: 'LENIENT',  bg: '#065f46', fg: '#d1fae5' },
+                        'coord-identity':       { label: 'IDENTITY', bg: '#065f46', fg: '#d1fae5' },
+                        'route-level':          { label: 'ROUTE',    bg: '#78350f', fg: '#fde68a' },
+                        'coord-proximity-only': { label: 'PROXIMITY', bg: '#7f1d1d', fg: '#fecaca' }
+                    };
+                    const cfg = confLabels[confidence] || { label: confidence.toUpperCase(), bg: '#334155', fg: '#cbd5e1' };
+                    badgeEl.textContent = cfg.label;
+                    badgeEl.style.background = cfg.bg;
+                    badgeEl.style.color = cfg.fg;
+                } else {
+                    badgeEl.style.display = 'none';
+                }
+            }
+            if (warningEl) {
+                warningEl.style.display = (confidence === 'coord-proximity-only') ? 'block' : 'none';
+            }
+
+            // v5.9.2 (X6): Match tier + feed stop IDs rows
+            const matchTierRow = document.getElementById('resolved-tram-match-tier-row');
+            const matchTierEl = document.getElementById('resolved-tram-match-tier');
+            if (matchTierEl && matchTierRow) {
+                if (diag.tramMatchTier) {
+                    matchTierRow.style.display = 'block';
+                    matchTierEl.textContent = diag.tramMatchTier;
+                } else {
+                    matchTierRow.style.display = 'none';
+                }
+            }
+            const feedIdsRow = document.getElementById('resolved-tram-feed-ids-row');
+            const feedIdsEl = document.getElementById('resolved-tram-feed-ids');
+            if (feedIdsEl && feedIdsRow) {
+                const ids = Array.isArray(diag.tramFeedStopIdsResolved) ? diag.tramFeedStopIdsResolved : [];
+                if (ids.length > 0) {
+                    feedIdsRow.style.display = 'block';
+                    feedIdsEl.textContent = ids.map(id => sanitize(String(id))).join(', ');
+                } else {
+                    feedIdsRow.style.display = 'none';
+                }
+            }
 
             const candidatesEl = document.getElementById('resolved-candidates');
             if (candidatesEl) {
@@ -10725,7 +10781,7 @@
                     const rendererVersion = v.components?.renderer?.version || 'v3.2';
                     const firmwareVersion = v.components?.firmware?.version || 'CC-FW-8.1.0';
                     const buildDate = v.date || new Date().toISOString().split('T')[0];
-                    const systemVersion = v.system?.version || '5.9.1';
+                    const systemVersion = v.system?.version || '5.9.2';
 
                     // Global footer
                     document.getElementById('cc-footer-commutecompute-version').textContent = scVersion;
@@ -10770,7 +10826,7 @@
                     document.getElementById('cc-footer-commutecompute-version').textContent = 'v4.1';
                     document.getElementById('cc-footer-renderer-version').textContent = 'v3.2';
                     document.getElementById('cc-footer-build-date').textContent = new Date().toISOString().split('T')[0];
-                    document.getElementById('cc-footer-system-version').textContent = 'v5.9.1';
+                    document.getElementById('cc-footer-system-version').textContent = 'v5.9.2';
                 });
         }
 
@@ -10871,7 +10927,7 @@
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">System</span>
-                    <span class="cc-footer-version-value" id="cc-footer-system-version">v5.9.1</span>
+                    <span class="cc-footer-version-value" id="cc-footer-system-version">v5.9.2</span>
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">Build</span>

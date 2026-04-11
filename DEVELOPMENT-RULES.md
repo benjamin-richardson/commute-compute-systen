@@ -4569,6 +4569,46 @@ Transit leg subtitles MUST include both the origin (boarding) stop name and the 
 
 **Rationale:** "No commute today" is a USER message, not an ENGINE state. The engine always has enough information to compute the morning commute from the configured home → work pair; suppressing leg output on non-commute days is a category error because the admin panel and device preview use the same leg list to display "this is what your tomorrow commute would look like" in tomorrow mode. Empty legs break tomorrow mode, terminus-as-work configurations, and the entire confidence calculation. The invariant is: **compute always, render with day-specific framing**.
 
+### 23.15 Tram Stop-Match Pipeline — Identity First, Proximity Last (v5.9.2)
+
+**[CRITICAL]:** The tram GTFS-RT stop-match cascade MUST run identity-based tiers before fuzzy proximity matching. Coordinate proximity (300 m) is a LAST-RESORT fallback only — never a primary identity mechanism.
+
+**Background:** Prior to v5.9.2, the tram cascade in `src/services/opendata-client.js::getDepartures` called `processCoordinateProximitySearch` (Tier 2) before `processAllTripsStopSearch` and short-circuited when coord-proximity returned three or more results. Coord-proximity uses a 300 m radius around the configured tram stop and accepts any tram trip passing within that distance — including trips on parallel streets. For stop 18705 (Tivoli Rd/Toorak Rd), this produced Route 19 matches from Chapel Street (~236 m away) instead of the correct Route 58 on Toorak Road. The founder's live cross-reference against Transport Victoria repeatedly surfaced the wrong route across v5.8.1, v5.8.2, v5.9.0 and v5.9.1.
+
+The fix in v5.9.2 is an architectural reordering of the cascade plus a new identity-resolution tier that bridges the feed/static stop-ID namespace gap using the same static coordinate lookup (`VIC_TRAM_STOPS_WITH_COORDS`) that was already present in the repo. **No hardcoded data, no committed snapshot, no build scripts** — the bridge is pure runtime computation from the live feed plus existing coordinate data.
+
+**Required cascade order for tram stop-match** (`src/services/opendata-client.js::getDepartures` for `mode === 'tram'`):
+1. **`processGtfsRtDepartures`** — exact stop-id match via `matchesStopId` (handles prefixed `aus:vic:tram-NNNN` via suffix-colon/suffix-dash). Source: `gtfs-rt`.
+2. **Alt stop ID retry** — if the engine pre-computed alternative feed-side IDs via `altStopIds`, retry `processGtfsRtDepartures` for each. Source: `gtfs-rt`.
+3. **`processAllTripsStopSearch`** — lenient trailing-numeric matching (last 3–4 digits). Source: `gtfs-rt-scan`.
+4. **`processCoordIdentityMatch`** *(v5.9.2 NEW)* — bridges the feed/static ID namespace gap by comparing the STATIC coordinates of each feed stop ID against the target stop's coordinates with a TIGHT 15 m radius. A match within 15 m means "same physical platform, different ID format in the feed". Source: `gtfs-rt-coord-identity`.
+5. **`processRouteLevelDepartures`** — fallback when stop-level identity fails and the caller has provided a known `routeNumber` or `lineCode`. Source: `gtfs-rt-route`.
+6. **`processCoordinateProximitySearch`** — LAST RESORT only. 300 m fuzzy radius. Fires only when tiers 1–5 all return zero. Source: `gtfs-rt-coord`.
+
+**The 15 m threshold for coord-identity is deterministic**, not heuristic:
+- Tram platforms are typically under 10 m wide.
+- Inbound/outbound directional pairs of the same physical stop sit within 5–15 m of each other.
+- The next-nearest stop on any route is always >30 m away (same-street stops are at least 100 m apart; parallel-street stops are 200+ m apart).
+- 15 m therefore guarantees that a coord-identity match IS the target stop, not a neighbour.
+
+**Prohibited patterns (review reject):**
+- Adding any new tier above coord-identity that uses fuzzy geographic matching (>15 m radius). The only legitimate tier between stop-level exact and coord-identity is lenient trailing-numeric scan.
+- Hardcoded feed-stop-id → static-stop-id mappings. The bridge MUST be via runtime haversine against `VIC_TRAM_STOPS_WITH_COORDS` — no snapshot files, no build scripts that produce mapping data, no committed JSONs.
+- Short-circuiting the cascade when coord-identity returns a non-empty result if earlier tiers might also have results. All identity-based tiers (T1–T5) merge their results via trip-id dedup before falling to T6.
+- Calling `processCoordinateProximitySearch` (T6) when T4 (`processCoordIdentityMatch`) has any output. T6 is last-resort only.
+
+**Required diagnostic fields in `_liveDataDiag`** (exposed by `api/commutecompute.js`):
+- `tramRouteSelectionConfidence`: one of `exact-stop-id`, `lenient-scan`, `coord-identity`, `route-level`, `coord-proximity-only`. Derived from the `source` field of the live trams array — any other value is a regression.
+- `tramMatchTier`: the `matchMethod` returned by `getDepartures._feedInfo`, indicating which cascade tier actually matched.
+- `tramFeedStopIdsResolved`: array of feed stop IDs that resolved to static coordinates within 15 m of the target. Empirical observation (not hardcoded mapping) useful for cross-reference against TramTracker / Transport Victoria.
+- `tramIdentityRadiusMetresUsed`: the radius applied (default 15).
+
+**Verification requirement (`/cc-deploy-verify` Agent A):** It is a BLOCKING regression if `tramRouteSelectionConfidence === 'coord-proximity-only'` while `tramFeedEntities >= 3`. That combination means the pipeline had plenty of data but was unable to resolve any identity-based tier — indicating either the cascade has been reordered incorrectly or the identity radius has been compromised.
+
+**Cross-reference requirement:** After every tram pipeline change, Agent A MUST cross-reference the selected tram route against Transport Victoria's `/departures` page for the same stop. A mismatch is a BLOCKING regression.
+
+**Rationale:** Every tram-route-identification bug in the v5.8.1 → v5.9.1 series was a symptom of the same architectural flaw: the cascade treated coord-proximity (300 m) as a primary identity mechanism rather than a last-resort fallback. v5.9.2 closes the class of bug by giving the pipeline a data-free, deterministic way to bridge the feed/static ID gap. After v5.9.2, no further heuristics can be added above the identity tiers — the cascade order is the rule.
+
 ---
 
 ## Section 24: System Architecture Principles (MANDATORY)
