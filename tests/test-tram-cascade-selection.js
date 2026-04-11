@@ -1438,3 +1438,131 @@ describe('tramStopCoordOverride — v5.9.8 (DD2 tram stop coord override hardeni
   });
 });
 
+// ========================================================================
+// v5.9.9 (EE1) — Direct-entry lat/lon escape hatch in /api/admin/preferences
+// ========================================================================
+//
+// Pure-function replica of the EE1 direct-coord branch in
+// api/admin/preferences.js::handlePost. When the inline handler is updated,
+// this replica MUST be updated in lock-step. Fixtures use only generic
+// labels and synthetic arithmetic offsets per §1.1.
+
+/**
+ * Pure-function replica of the EE1 branch in handlePost. Takes a POST body
+ * and a mock geocoder; returns the computed `locations[field]` record that
+ * would be written to KV. Isolates the direct-coord decision branch.
+ */
+function computeLocationRecordForDirectEntry(body, mockGeocode) {
+  const { field, value, lat, lon } = body;
+  if (!['home', 'work', 'cafe'].includes(field)) {
+    throw new Error('unsupported field: ' + field);
+  }
+  if (!value) return null;
+
+  const numericLat = Number(lat);
+  const numericLon = Number(lon);
+  const hasDirectCoord =
+    lat != null && lon != null &&
+    Number.isFinite(numericLat) && Number.isFinite(numericLon) &&
+    Math.abs(numericLat) <= 90 && Math.abs(numericLon) <= 180;
+
+  if (hasDirectCoord) {
+    return {
+      address: value,
+      name: value.split(',')[0],
+      lat: numericLat,
+      lon: numericLon,
+      suburb: null,
+      source: 'direct-entry',
+      _addressHash: _addrHash(value)
+    };
+  }
+
+  // Fall through to geocoder
+  const geocoded = mockGeocode(value);
+  if (geocoded) {
+    return { ...geocoded, _addressHash: _addrHash(value) };
+  }
+  return null;
+}
+
+describe('handlePost direct-entry escape hatch — v5.9.9 (EE1)', () => {
+  const SYNTH_HOME_ADDRESS = 'A street, A suburb, AU';
+  const SYNTH_LAT = -37.8000;
+  const SYNTH_LON = 145.0000;
+
+  // Mock geocoder that returns a result with a distinctive source marker
+  const mockGeocodeSuccess = (addr) => ({
+    address: addr,
+    name: addr.split(',')[0],
+    lat: SYNTH_LAT + 0.01, // deliberately different from direct-entry
+    lon: SYNTH_LON + 0.01,
+    suburb: 'A Suburb',
+    source: 'mock-geocode'
+  });
+
+  it('direct coord valid → bypass geocoder, write caller-supplied lat/lon, compute address hash', () => {
+    let geocodeCallCount = 0;
+    const spyGeocode = (addr) => { geocodeCallCount += 1; return mockGeocodeSuccess(addr); };
+    const body = { field: 'home', value: SYNTH_HOME_ADDRESS, lat: SYNTH_LAT, lon: SYNTH_LON };
+    const record = computeLocationRecordForDirectEntry(body, spyGeocode);
+    assert.equal(record.lat, SYNTH_LAT, 'direct lat must be written verbatim');
+    assert.equal(record.lon, SYNTH_LON, 'direct lon must be written verbatim');
+    assert.equal(record.source, 'direct-entry', 'source marker must be direct-entry');
+    assert.ok(record._addressHash, 'address hash must be pre-computed');
+    assert.equal(record._addressHash, _addrHash(SYNTH_HOME_ADDRESS));
+    assert.equal(geocodeCallCount, 0, 'geocoder MUST NOT be called when direct coord provided');
+  });
+
+  it('direct coord missing lat → fall through to geocoder', () => {
+    let geocodeCallCount = 0;
+    const spyGeocode = (addr) => { geocodeCallCount += 1; return mockGeocodeSuccess(addr); };
+    const body = { field: 'home', value: SYNTH_HOME_ADDRESS, lon: SYNTH_LON };
+    const record = computeLocationRecordForDirectEntry(body, spyGeocode);
+    assert.equal(record.source, 'mock-geocode', 'must fall through to geocoder');
+    assert.equal(geocodeCallCount, 1, 'geocoder MUST be called exactly once');
+    assert.ok(record._addressHash, 'geocoded result must also carry the address hash');
+  });
+
+  it('direct coord invalid (NaN string) → fall through to geocoder', () => {
+    let geocodeCallCount = 0;
+    const spyGeocode = (addr) => { geocodeCallCount += 1; return mockGeocodeSuccess(addr); };
+    const body = { field: 'home', value: SYNTH_HOME_ADDRESS, lat: 'abc', lon: SYNTH_LON };
+    const record = computeLocationRecordForDirectEntry(body, spyGeocode);
+    assert.equal(record.source, 'mock-geocode', 'NaN lat must not be treated as direct-entry');
+    assert.equal(geocodeCallCount, 1);
+  });
+
+  it('direct coord out of range (lat > 90) → fall through to geocoder', () => {
+    let geocodeCallCount = 0;
+    const spyGeocode = (addr) => { geocodeCallCount += 1; return mockGeocodeSuccess(addr); };
+    const body = { field: 'home', value: SYNTH_HOME_ADDRESS, lat: 100, lon: SYNTH_LON };
+    const record = computeLocationRecordForDirectEntry(body, spyGeocode);
+    assert.equal(record.source, 'mock-geocode', 'out-of-range lat must reject direct-entry path');
+    assert.equal(geocodeCallCount, 1);
+  });
+
+  it('direct coord round-trip: DD1 fast path triggers on subsequent read without calling geocoder', async () => {
+    // Simulates the v5.9.9 EE1 write followed by a v5.9.8 DD1 read. After
+    // EE1 writes the lat/lon + address hash, DD1's fast-path must hit
+    // immediately with source === 'cached-hash-match' and NOT call the
+    // geocoder — this is the mechanism that makes runtime geocoder
+    // breakage irrelevant once the user has pasted a direct coord.
+    const directBody = { field: 'home', value: SYNTH_HOME_ADDRESS, lat: SYNTH_LAT, lon: SYNTH_LON };
+    const writtenRecord = computeLocationRecordForDirectEntry(directBody, () => null);
+    const kvPrefsAfterWrite = { locations: { home: writtenRecord } };
+    let driftCallCount = 0;
+    const spyDriftGeocode = async () => {
+      driftCallCount += 1;
+      return { lat: SYNTH_LAT, lon: SYNTH_LON };
+    };
+    const driftResult = await ensureFreshHomeCoordsReplica(kvPrefsAfterWrite, spyDriftGeocode);
+    assert.equal(driftResult.source, 'cached-hash-match',
+      'DD1 must take the fast path because the EE1 write included the correct hash');
+    assert.equal(driftCallCount, 0,
+      'DD1 geocoder MUST NOT be called on a round-trip read after EE1 direct-entry write');
+    assert.equal(driftResult.home.lat, SYNTH_LAT);
+    assert.equal(driftResult.home.lon, SYNTH_LON);
+  });
+});
+

@@ -240,11 +240,25 @@ const HOME_COORD_REJECT_THRESHOLD_M = 2000; // above this: reject fresh as vendo
 const HOME_COORD_GEOCODE_TIMEOUT_MS = 5000;
 
 // In-memory cache for the per-serverless-instance warm path. Key is the
-// canonicalised address; value is { coord, hash, timestamp }. This avoids
-// re-hitting the free-tier geocoder when the same address is resolved twice
-// within a short window across cold-start reuses.
+// canonicalised address; value is { coord, hash, timestamp } for successful
+// geocodes or { failed: true, timestamp } for failure memoisation (v5.9.9
+// EE3). This avoids re-hitting the free-tier geocoder when the same address
+// is resolved twice within a short window across cold-start reuses, and
+// prevents thrashing the geocoder endpoint on a known-broken environment
+// where every attempt adds ~5 s of latency and every failed request
+// compounds rate-limiting against Nominatim's free OSM infrastructure.
 const _freshHomeCoordMemoryCache = new Map();
-const _freshHomeCoordMemoryTtlMs = 10 * 60 * 1000; // 10 min
+const _freshHomeCoordMemoryTtlMs = 10 * 60 * 1000; // 10 min for success entries
+const _freshHomeCoordFailureTtlMs = 60 * 1000;      // 60 s for failure entries — v5.9.9 (EE3)
+
+// v5.9.9 (EE3): diagnostic counter — number of NEW failures recorded since
+// the serverless instance warmed up. Does NOT increment when the cache
+// serves an already-recorded failure; only increments on the transition
+// from "attempted the geocoder" to "stored the failure verdict". Diagnostic
+// only; surfaced on _liveDataDiag.homeCoordFreshnessFailureCount so
+// operators can see whether the broken-environment cache is actively
+// suppressing geocoder thrashing.
+let _freshHomeCoordFailureCount = 0;
 
 function _canonicaliseAddress(address) {
   if (!address || typeof address !== 'string') return '';
@@ -307,19 +321,36 @@ async function ensureFreshHomeCoords(kvPrefs, diag) {
   }
 
   // Memory cache check — avoid hitting the free-tier geocoder on repeat
-  // requests within the same serverless instance warm window
+  // requests within the same serverless instance warm window. Two distinct
+  // entry shapes:
+  //   { coord, hash, timestamp }        — successful fresh geocode (10 min TTL)
+  //   { failed: true, timestamp }       — v5.9.9 (EE3) failure memoisation
+  //                                       (60 s TTL) used to suppress repeat
+  //                                       geocoder calls against a known-
+  //                                       broken environment.
   const canonical = _canonicaliseAddress(address);
   const memoryEntry = _freshHomeCoordMemoryCache.get(canonical);
-  if (memoryEntry && (Date.now() - memoryEntry.timestamp) < _freshHomeCoordMemoryTtlMs) {
-    diagOut.homeCoordFreshness = { source: 'memory-cache' };
-    const mergedHome = { ...home, lat: memoryEntry.coord.lat, lon: memoryEntry.coord.lon, _addressHash: memoryEntry.hash };
-    // Persist to KV if the stored value differs from the cached fresh value
-    if (!storedHash || storedHash !== memoryEntry.hash) {
-      const updated = { ...kvPrefs, locations: { ...(kvPrefs.locations || {}), home: mergedHome } };
-      setPreferences(updated).catch(() => {});
-      return { kvPrefs: updated, home: mergedHome };
+  if (memoryEntry) {
+    // v5.9.9 (EE3): failure memoisation short-circuit
+    if (memoryEntry.failed === true && (Date.now() - memoryEntry.timestamp) < _freshHomeCoordFailureTtlMs) {
+      diagOut.homeCoordFreshness = {
+        source: 'memory-cache-failed',
+        reason: memoryEntry.reason || 'unknown'
+      };
+      return { kvPrefs, home: home || null };
     }
-    return { kvPrefs, home: mergedHome };
+    // Success entry short-circuit
+    if (memoryEntry.coord && (Date.now() - memoryEntry.timestamp) < _freshHomeCoordMemoryTtlMs) {
+      diagOut.homeCoordFreshness = { source: 'memory-cache' };
+      const mergedHome = { ...home, lat: memoryEntry.coord.lat, lon: memoryEntry.coord.lon, _addressHash: memoryEntry.hash };
+      // Persist to KV if the stored value differs from the cached fresh value
+      if (!storedHash || storedHash !== memoryEntry.hash) {
+        const updated = { ...kvPrefs, locations: { ...(kvPrefs.locations || {}), home: mergedHome } };
+        setPreferences(updated).catch(() => {});
+        return { kvPrefs: updated, home: mergedHome };
+      }
+      return { kvPrefs, home: mergedHome };
+    }
   }
 
   // Slow path: run the geocoder
@@ -327,12 +358,30 @@ async function ensureFreshHomeCoords(kvPrefs, diag) {
   try {
     fresh = await _runGeocodeWithTimeout(address, HOME_COORD_GEOCODE_TIMEOUT_MS);
   } catch (err) {
-    diagOut.homeCoordFreshness = { source: 'geocode-failed', error: (err && err.message) || 'unknown' };
+    const errMsg = (err && err.message) || 'unknown';
+    diagOut.homeCoordFreshness = { source: 'geocode-failed', error: errMsg };
+    // v5.9.9 (EE3): record the failure so subsequent requests within the
+    // 60 s TTL short-circuit to the memory-cache-failed branch above.
+    _freshHomeCoordMemoryCache.set(canonical, {
+      failed: true,
+      reason: errMsg,
+      timestamp: Date.now()
+    });
+    _freshHomeCoordFailureCount += 1;
     return { kvPrefs, home: home || null };
   }
 
   if (!fresh || fresh.lat == null || fresh.lon == null) {
     diagOut.homeCoordFreshness = { source: 'geocode-empty' };
+    // v5.9.9 (EE3): also memoise empty responses — they indicate the
+    // geocoder ran but resolved nothing for this address, which is just
+    // as wasteful to repeat as an outright error.
+    _freshHomeCoordMemoryCache.set(canonical, {
+      failed: true,
+      reason: 'geocode-empty',
+      timestamp: Date.now()
+    });
+    _freshHomeCoordFailureCount += 1;
     return { kvPrefs, home: home || null };
   }
 
@@ -4144,6 +4193,17 @@ export default async function handler(req, res) {
         // which code path (cache hit, drift-corrected overwrite, vendor
         // misresolve rejection, timeout fallback) was taken.
         homeCoordFreshness: homeCoordFreshnessDiag.homeCoordFreshness || { source: 'not-run' },
+        // v5.9.9 (EE3): running count of NEW geocoder failures recorded
+        // by the memory-cache failure memoisation path since this
+        // serverless instance warmed up. Increments only on the
+        // transition from "attempted" to "stored failure verdict";
+        // repeated cache-hits of a previously-stored failure do NOT
+        // increment. A non-zero value here combined with a
+        // homeCoordFreshness.source === 'memory-cache-failed' verdict
+        // indicates the failure cache is actively suppressing
+        // geocoder thrashing against a broken environment — this is
+        // expected and healthy, not a regression.
+        homeCoordFreshnessFailureCount: _freshHomeCoordFailureCount,
         // v5.9.8 (DD2): tram stop coord override result. See the hardening
         // block near the cascade call site. The `resolved` flag is true
         // only when the exact dataset lookup succeeded; `fallbackUsed`
