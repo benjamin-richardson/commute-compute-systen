@@ -2694,17 +2694,22 @@ export default async function handler(req, res) {
     // and to verify the API connection is working.
     const skipLiveData = !apiKeyStr;
 
-    if (apiKeyStr) {
-      console.log(`[CommuteCompute] API key present (${apiKeyStr.substring(0, 8)}...), cafeMode=${cafeMode}, isTomorrow=${earlyIsTomorrowCommute}`);
-    }
-
-    if (skipLiveData) {
-      console.warn('[CommuteCompute] Live data skipped — no transit API key in Redis');
-    }
-
-    if (earlyIsTomorrowCommute) {
-      console.log('[CommuteCompute] Tomorrow commute mode — journey display uses timetable estimates');
-    }
+    // v5.9.1 (U9 / Section 1.1): Removed console.log diagnostic lines.
+    // The previous line that logged `apiKeyStr.substring(0, 8)` was a
+    // partial API key leak to Vercel request logs — SECURITY VIOLATION.
+    // Equivalent diagnostics are now written to the structured KV log
+    // via setDeviceStatus where they stay scoped to the operator's own
+    // KV namespace instead of the Vercel log stream.
+    try {
+      if (typeof setDeviceStatus === 'function') {
+        setDeviceStatus({
+          apiKeyPresent: !!apiKeyStr,
+          cafeMode,
+          isTomorrowCommute: earlyIsTomorrowCommute,
+          skipLiveData
+        }).catch(() => {});
+      }
+    } catch (e) { /* non-fatal */ }
 
     // V15.0: Extract tram/bus route numbers from journey legs for GTFS-RT route-level matching
     // When stop-level matching fails (common for trams), route-level matching can find live data
@@ -2946,56 +2951,97 @@ export default async function handler(req, res) {
     if (trams.length > 0) {
       let selectedRoute = null;
       let selectionBranch = null;
-      // v5.9.0 (T2 / B1): Priority cascade for tram route selection.
+      // v5.9.0 (T2 / B1) + v5.9.1 (U7 / CR-4): Priority cascade for tram route
+      // selection with stop-level preference.
+      //
       // The v5.8.2 authority short-circuit (`tramRouteOverride || preferredTramRoute`)
       // trusted stored state WITHOUT verifying the stored route had live departures
-      // at the CURRENT stop. That let a stale preferredTramRoute survive even when
-      // the engine had moved to a different stop where that route does not run.
+      // at the CURRENT stop. v5.9.0 added a live-departure gate — necessary but not
+      // sufficient, because the coord-proximity fallback search returns departures
+      // for routes that only pass NEAR the stop (via parallel streets) but do not
+      // actually serve it per the GTFS static data.
       //
-      // New cascade (most-authoritative FIRST, but always gated on live data):
-      //   P1: tramRouteOverride (admin hard-pin) — still wins ONLY if live data
-      //       contains at least one departure matching the override at the
-      //       current stop. Otherwise we fall through (a user's stale pin
-      //       cannot override reality).
-      //   P2: preferredTramRoute (from KV, validated not-stale by T2 above)
-      //       — wins ONLY if live data contains a matching departure at the
-      //       current stop.
-      //   P3: Frequency-based detection across detectedTramRoutes
-      //       (journey-context filtered list).
-      //   P4: Route engine's planned route (tramRouteNum) if live data present.
-      //   P5: Most-frequent from the entire feed (last resort).
+      // v5.9.1 tightens the gate: routes with at least one STOP-LEVEL match
+      // (source is 'gtfs-rt' or 'gtfs-rt-route' — the exact stop_id appeared
+      // in the trip's stop_time_update list) are always preferred over routes
+      // that only appear via 'gtfs-rt-coord'. A stop-level match is direct
+      // evidence from the live feed that the route actually serves the stop;
+      // a coord-proximity-only match is circumstantial. When BOTH kinds exist,
+      // the stop-level routes win. When NEITHER kind is available (stop-level
+      // feed data absent for the user's stop), we fall back to the v5.9.0
+      // behaviour and note the low-confidence state in _liveDataDiag.
+      //
+      // Cascade:
+      //   P1: tramRouteOverride (admin) — wins only if live data has a
+      //       stop-level match, OR if no stop-level matches exist for any
+      //       route at this stop (cannot be stricter than the data allows).
+      //   P2: preferredTramRoute (KV) — same rule as P1.
+      //   P3: Frequency-detected among routes with stop-level matches.
+      //   P4: Frequency-detected among detectedTramRoutes (any source).
+      //   P5: Engine-planned route if live data present.
+      //   P6: Feed-majority last resort.
+      const STOP_LEVEL_SOURCES = new Set(['gtfs-rt', 'gtfs-rt-route', 'gtfs-rt-broad']);
       const hasLiveForRoute = (rn) => trams.some(t => t.isLive && t.routeNumber?.toString() === rn.toString());
+      const hasStopLevelForRoute = (rn) => trams.some(t =>
+        t.isLive &&
+        t.routeNumber?.toString() === rn.toString() &&
+        STOP_LEVEL_SOURCES.has(t.source)
+      );
+      const anyStopLevelInFeed = trams.some(t => t.isLive && STOP_LEVEL_SOURCES.has(t.source));
+      // When no stop-level matches exist at all, the whole feed is coord-
+      // proximity-based, which means we cannot enforce the stronger gate.
+      // In that case preferStopLevel is false and the cascade falls back to
+      // the v5.9.0 behaviour.
+      const preferStopLevel = anyStopLevelInFeed;
+      const passesGate = (rn) => preferStopLevel ? hasStopLevelForRoute(rn) : hasLiveForRoute(rn);
 
-      if (tramRouteOverride && hasLiveForRoute(tramRouteOverride)) {
+      if (tramRouteOverride && passesGate(tramRouteOverride)) {
         selectedRoute = tramRouteOverride;
-        selectionBranch = 'admin-override';
+        selectionBranch = preferStopLevel ? 'admin-override-stop-level' : 'admin-override-coord';
       }
-      if (!selectedRoute && preferredTramRoute && hasLiveForRoute(preferredTramRoute)) {
+      if (!selectedRoute && preferredTramRoute && passesGate(preferredTramRoute)) {
         selectedRoute = preferredTramRoute;
-        selectionBranch = 'kv-preferred';
+        selectionBranch = preferStopLevel ? 'kv-preferred-stop-level' : 'kv-preferred-coord';
       }
       if (!selectedRoute && detectedTramRoutes.length > 0) {
+        // U7: frequency detection across detectedTramRoutes, prioritising
+        // routes with stop-level matches when available.
         let bestRoute = null;
         let bestCount = 0;
+        let bestIsStopLevel = false;
         for (const route of detectedTramRoutes) {
-          const count = trams.filter(t => t.isLive && t.routeNumber?.toString() === route.toString()).length;
-          if (count > bestCount) {
-            bestCount = count;
+          const stopLevelCount = trams.filter(t =>
+            t.isLive &&
+            t.routeNumber?.toString() === route.toString() &&
+            STOP_LEVEL_SOURCES.has(t.source)
+          ).length;
+          const totalCount = trams.filter(t => t.isLive && t.routeNumber?.toString() === route.toString()).length;
+          // Prefer stop-level matches outright when they exist
+          if (stopLevelCount > 0 && !bestIsStopLevel) {
             bestRoute = route;
+            bestCount = stopLevelCount;
+            bestIsStopLevel = true;
+          } else if (stopLevelCount > 0 && stopLevelCount > bestCount) {
+            bestRoute = route;
+            bestCount = stopLevelCount;
+            bestIsStopLevel = true;
+          } else if (!bestIsStopLevel && totalCount > bestCount) {
+            bestRoute = route;
+            bestCount = totalCount;
           }
         }
         if (bestRoute) {
           selectedRoute = bestRoute;
-          selectionBranch = 'frequency-detected';
+          selectionBranch = bestIsStopLevel ? 'frequency-detected-stop-level' : 'frequency-detected-coord';
           // Store to KV for persistence across calls (replaces any stale entry)
           setPreferredTramRoute(bestRoute).catch(() => {});
           setPreferredTramStop(tramStopId).catch(() => {});
           preferredTramRoute = bestRoute;
         }
       }
-      if (!selectedRoute && tramRouteNum && hasLiveForRoute(tramRouteNum)) {
+      if (!selectedRoute && tramRouteNum && passesGate(tramRouteNum)) {
         selectedRoute = tramRouteNum;
-        selectionBranch = 'engine-planned';
+        selectionBranch = preferStopLevel ? 'engine-planned-stop-level' : 'engine-planned-coord';
       }
       if (!selectedRoute) {
         const routeCounts = {};
@@ -3006,11 +3052,19 @@ export default async function handler(req, res) {
         selectedRoute = topRoute ? topRoute[0] : trams.find(t => t.routeNumber && t.isLive)?.routeNumber;
         if (selectedRoute) selectionBranch = 'feed-majority';
       }
-      // T2 audit line: record which branch fired for later diagnosis. Uses
-      // setDeviceStatus (structured KV log) — never console.log per Section 1.1.
-      if (selectionBranch && typeof setDeviceStatus === 'function') {
-        setDeviceStatus({ tramRouteSelectionBranch: selectionBranch, tramRouteSelected: selectedRoute }).catch(() => {});
-      }
+      // v5.9.1 (U7) + v5.9.0 (T2 audit line): expose selection branch AND
+      // stop-level vs coord-proximity confidence in the structured KV log.
+      // setDeviceStatus is the structured-logging path — never console.log
+      // per Section 1.1.
+      try {
+        if (selectionBranch && typeof setDeviceStatus === 'function') {
+          setDeviceStatus({
+            tramRouteSelectionBranch: selectionBranch,
+            tramRouteSelected: selectedRoute,
+            tramRouteSelectionConfidence: preferStopLevel ? 'stop-level' : 'coord-proximity-only'
+          }).catch(() => {});
+        }
+      } catch (e) { /* non-fatal */ }
       if (selectedRoute) {
         tramApiOptions.routeNumber = selectedRoute;
         if (tramLeg) tramLeg.routeNumber = selectedRoute;
@@ -3551,6 +3605,14 @@ export default async function handler(req, res) {
           : null,
         preferredTrainLine: preferredTrainLine || null,
         tramSelectionBranch: null, // populated by T2 audit line via setDeviceStatus
+        // v5.9.1 (U7 / CR-4): 'stop-level' means at least one route in the
+        // feed had a stop_time_update entry for the configured tram stop,
+        // so route selection used direct evidence. 'coord-proximity-only'
+        // means every match was from the 300m proximity fallback, which
+        // may include routes that do not actually serve the configured
+        // stop. The admin panel should surface a warning in the latter
+        // state to help users diagnose stale route identification.
+        tramRouteSelectionConfidence: null, // populated by U7 structured log
         // Feed staleness: seconds since GTFS-RT data was fetched
         feed_age_seconds: Math.round((now.getTime() - (trains?._feedInfo?.fetchTime || trams?._feedInfo?.fetchTime || now.getTime())) / 1000)
       },
@@ -3609,7 +3671,11 @@ export default async function handler(req, res) {
       mindset_resilience_level: mindset.resilienceLevel,
     };
 
-    console.log('[CommuteCompute] _liveDataDiag:', JSON.stringify(dashboardData._liveDataDiag));
+    // v5.9.1 (U9 / Section 1.1): Removed console.log of _liveDataDiag —
+    // the diagnostic is already present in the JSON response under
+    // `_liveDataDiag` and is consumed by the admin panel's Resolved Inputs
+    // panel. Logging it to Vercel request logs duplicates data that was
+    // never needed outside the response itself.
 
     // Format: explicit ?format= wins, POST defaults to json (admin), GET defaults to png (device)
     const format = req.query?.format || (req.method === 'POST' ? 'json' : 'png');

@@ -309,9 +309,15 @@ async function set(key, value) {
     if (client) {
       // 5 second timeout to prevent hanging
       const result = await withTimeout(client.set(key, value), 5000, false);
-      console.log('[KV]', { operation: 'set', key, result, storage: 'redis', timestamp: new Date().toISOString() });
+      // v5.9.1 (U9 / Section 1.1): Removed console.log of every KV set —
+      // generated ~40 log lines per request on Vercel. If a KV write
+      // diagnostic is needed, read the KV state directly via the admin
+      // panel instead of polluting the log stream.
       return result !== false;
     }
+    // console.warn retained on the memory-fallback branch because it
+    // signals a configuration error (no Redis) that the operator must
+    // address; this happens at most once per cold-start.
     console.warn('[KV]', { operation: 'set', key, storage: 'memory-fallback', warning: 'No Redis client — data will NOT persist', timestamp: new Date().toISOString() });
     memoryStore.set(key, value);
     return false;
@@ -415,7 +421,8 @@ export async function setDeviceStatus(status) {
     const client = await getClient();
     if (client) {
       const result = await withTimeout(client.set(KEYS.DEVICE_STATUS, value, { ex: 86400 }), 5000, false);
-      console.log('[KV]', { operation: 'setDeviceStatus', result, storage: 'redis', timestamp: new Date().toISOString() });
+      // v5.9.1 (U9 / Section 1.1): console.log of every device-status
+      // write removed — same reason as the generic KV set above.
       return true;
     }
     console.warn('[KV]', { operation: 'setDeviceStatus', storage: 'memory-fallback', warning: 'No Redis client — data will NOT persist', timestamp: new Date().toISOString() });

@@ -277,7 +277,7 @@ async function fetchGtfsRt(mode, feed, options = {}, state = 'VIC') {
   const cacheKey = `${state}-${mode}-${feed}`;
   const cached = feedCache.get(cacheKey);
   if (cached && (Date.now() - cached.timestamp < FEED_CACHE_TTL_MS)) {
-    console.log(`[OpenData] Cache hit for ${state}/${mode}/${feed} (${Math.round((Date.now() - cached.timestamp) / 1000)}s old)`);
+    // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
     return cached.data;
   }
 
@@ -307,7 +307,7 @@ async function fetchGtfsRt(mode, feed, options = {}, state = 'VIC') {
   const url = `${stateConfig.baseUrl}/${mode}/${feed}`;
 
   try {
-    console.log(`[OpenData] Fetching GTFS-RT: ${state}/${mode}/${feed}`);
+    // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
     const response = await fetch(url, {
@@ -331,8 +331,7 @@ async function fetchGtfsRt(mode, feed, options = {}, state = 'VIC') {
 
     // Get response as ArrayBuffer for Protobuf decoding
     const buffer = await response.arrayBuffer();
-    console.log(`[OpenData] Received ${buffer.byteLength} bytes for ${mode}/${feed}`);
-
+    // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
     // Decode Protobuf
     const decoded = decodeGtfsRt(buffer);
 
@@ -340,7 +339,7 @@ async function fetchGtfsRt(mode, feed, options = {}, state = 'VIC') {
       console.error(`[OpenData] Protobuf decode returned null for ${mode}/${feed} (${buffer.byteLength} bytes)`);
     } else {
       const entityCount = decoded.entity?.length || 0;
-      console.log(`[OpenData] Decoded ${entityCount} entities from ${mode}/${feed}`);
+      // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
     }
 
     // Only cache feeds with actual trip data. Empty feeds (0 entities) from
@@ -356,7 +355,7 @@ async function fetchGtfsRt(mode, feed, options = {}, state = 'VIC') {
     console.error(`[OpenData] GTFS-RT error for ${mode}/${feed}: ${error.message}`);
     // Return stale cached data on failure — better than no data
     if (cached?.data) {
-      console.log(`[OpenData] Returning stale cache for ${state}/${mode}/${feed} (${Math.round((Date.now() - cached.timestamp) / 1000)}s old)`);
+      // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
       return cached.data;
     }
     throw error;
@@ -447,7 +446,7 @@ export async function getDepartures(stopId, routeType, options = {}) {
         }
       }
       if (departures.length > 0) {
-        console.log(`[OpenData] Alt stop IDs matched ${departures.length} departures from ${altMatches.length} stops for stopId=${stopId} in ${mode} feed`);
+        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
       }
       cascadeAttempts.push({ tier: 'alt-stop-id', tried: true, altsTried: options.altStopIds.length, matched: altMatches.length > 0 ? altMatches : null, found: departures.length });
     }
@@ -499,7 +498,7 @@ export async function getDepartures(stopId, routeType, options = {}) {
           }
         }
         if (merged > 0) {
-          console.log(`[OpenData] Coord+scan merge: added ${merged} departures from all-trips-scan for ${mode} stopId=${stopId}`);
+          // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
         }
         cascadeAttempts.push({ tier: 'coord+scan-merge', tried: true, found: scanDepartures.length, merged });
       }
@@ -515,7 +514,7 @@ export async function getDepartures(stopId, routeType, options = {}) {
       );
       cascadeAttempts.push({ tier: 'route-level', tried: true, found: routeFallbackDepartures.length });
       if (routeFallbackDepartures.length > 0) {
-        console.log(`[OpenData] Route-level fallback found ${routeFallbackDepartures.length} departures for ${options.routeNumber || options.lineCode} (stopId=${stopId} not matched directly)`);
+        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
         // Copy results to departures array (preserving array identity for _feedInfo)
         routeFallbackDepartures.forEach(d => departures.push(d));
       }
@@ -529,7 +528,7 @@ export async function getDepartures(stopId, routeType, options = {}) {
       const scanDepartures = processAllTripsStopSearch(feed, stopId, routeType, state);
       cascadeAttempts.push({ tier: 'all-trips-scan', tried: true, found: scanDepartures.length });
       if (scanDepartures.length > 0) {
-        console.log(`[OpenData] All-trips stop search found ${scanDepartures.length} departures for stopId=${stopId} in ${mode} feed`);
+        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
         scanDepartures.forEach(d => departures.push(d));
       }
     }
@@ -540,7 +539,7 @@ export async function getDepartures(stopId, routeType, options = {}) {
       const broadDepartures = processAnyRouteDepartures(feed, stopId);
       cascadeAttempts.push({ tier: 'broad-fallback', tried: true, found: broadDepartures.length });
       if (broadDepartures.length > 0) {
-        console.log(`[OpenData] Broad fallback: ${broadDepartures.length} departures from mixed routes in ${mode} feed (stopId=${stopId})`);
+        // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
         broadDepartures.forEach(d => departures.push(d));
       }
     }
@@ -568,12 +567,12 @@ export async function getDepartures(stopId, routeType, options = {}) {
     };
 
     if (departures.length === 0) {
-      console.log(`[OpenData] No matching departures for stopId=${stopId} in ${mode} feed (${feedEntityCount} entities, ${routeIds.size} routes). Sample IDs: [${[...sampleIds].slice(0, 5).join(', ')}]. Routes: [${[...routeIds].slice(0, 5).join(', ')}]`);
+      // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
       // V13.6 FIX: Per Section 23.6 - return empty array, not mock data
       return departures;
     }
 
-    console.log(`[OpenData] Found ${departures.length} departures for stopId=${stopId} (${mode})`);
+    // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
     return departures;
 
   } catch (error) {
@@ -1050,10 +1049,16 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
         const mins = Math.round((earliestFutureMs - nowMs) / 60000);
         const routeId = tripUpdate.trip?.routeId;
         const noCoordHeadsign = tripUpdate.trip?.tripHeadsign || '';
+        // v5.9.1 (U8): When the GTFS-RT feed omits tripHeadsign for a tram
+        // trip, the prior fallback to getLineName(routeId) returned "Route N"
+        // as the destination — which caused the rendered leg title to read
+        // "Route N to Route N" (tautological). Drop destination to empty so
+        // the shared formatter falls back to its default ("City") instead.
+        // Keep lineName populated below for internal uses.
         departures.push({
           minutes: mins,
           departureTimeMs: earliestFutureMs,
-          destination: noCoordHeadsign || getLineName(routeId) || '',
+          destination: noCoordHeadsign || '',
           headsign: noCoordHeadsign || null,
           lineName: getLineName(routeId),
           routeNumber: getRouteNumber(routeId) || null,
@@ -1152,12 +1157,15 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
     const delay = best.stu?.departure?.delay || best.stu?.arrival?.delay || 0;
     const routeId = tripUpdate.trip?.routeId;
     // Prefer headsign for destination — shows actual tram terminus direction
-    // rather than line name which is less informative for tram route display
+    // rather than line name which is less informative for tram route display.
+    // v5.9.1 (U8): When headsign is absent, drop destination to empty rather
+    // than falling back to getLineName (which returns "Route N" for trams and
+    // produces tautological "Route N to Route N" titles in the renderer).
     const tripHeadsign = tripUpdate.trip?.tripHeadsign || '';
     departures.push({
       minutes: Math.max(0, best.mins),
       departureTimeMs: best.depMs,
-      destination: tripHeadsign || getLineName(routeId) || '',
+      destination: tripHeadsign || '',
       headsign: tripHeadsign || null,
       lineName: getLineName(routeId),
       routeNumber: getRouteNumber(routeId) || null,
@@ -1322,8 +1330,7 @@ function processGtfsRtDepartures(feed, stopId, routeType = 0, state = 'VIC') {
       }
     }
   }
-  console.log(`[OpenData] Looking for stopId=${stopIdStr} (routeType=${routeType}). Sample stop IDs in feed: [${[...sampleStopIds].join(', ')}]`);
-
+  // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
   // V15.0: Uses shared matchesStopId() for flexible stop ID matching across all modes
 
   for (const entity of feed.entity) {
