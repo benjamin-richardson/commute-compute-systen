@@ -727,11 +727,24 @@ function processRouteLevelDepartures(feed, stopId, routeNumber, routeType, lineC
       const isVIC = (state === 'VIC');
       const lineName = isVIC ? getLineName(routeId) : (tripUpdate.trip?.tripHeadsign || '');
       const finalStop = stus[stus.length - 1]?.stopId || '';
+      // v5.9.0 (T4 + T10 / B4): Mode-specific destination ordering.
+      //   Trains — line name is the semantically meaningful identifier
+      //            (the line code). Fall back to headsign.
+      //   Trams/buses — tripHeadsign carries the actual directional end
+      //                 (a suburb terminus name). Fall back to lineName.
+      // The old `lineName || headsign || ''` order produced a route number as
+      // the tram destination for every tram, hiding the real direction.
+      // Applied to ALL states (VIC path first, other states fall through
+      // since their lineName was already a headsign at line 728).
+      const tripHeadsign = tripUpdate.trip?.tripHeadsign || '';
+      const destination = isTrainMode
+        ? (lineName || tripHeadsign || '')
+        : (tripHeadsign || lineName || '');
 
       departures.push({
         minutes: Math.max(0, minutes),
         departureTimeMs: depMs,
-        destination: lineName || tripUpdate.trip?.tripHeadsign || '',
+        destination,
         lineName,
         routeNumber: extractedRoute || getRouteNumber(routeId) || null,
         routeId,
@@ -849,10 +862,19 @@ function processAllTripsStopSearch(feed, stopId, routeType, state = 'VIC') {
           );
         }) : false;
 
+        // v5.9.0 (T4 + T10 / B4): mode-specific destination ordering.
+        // Trains use line name; trams/buses use tripHeadsign.
+        const scanIsTrainMode = routeType === 0 || routeType === '0';
+        const scanTripHeadsign = tripUpdate.trip?.tripHeadsign || '';
+        const scanDestination = scanIsCitybound
+          ? 'City'
+          : (scanIsTrainMode
+              ? (lineName || scanTripHeadsign || '')
+              : (scanTripHeadsign || lineName || ''));
         departures.push({
           minutes: Math.max(0, minutes),
           departureTimeMs: depMs,
-          destination: scanIsCitybound ? 'City' : (lineName || tripUpdate.trip?.tripHeadsign || ''),
+          destination: scanDestination,
           lineName,
           routeNumber: getRouteNumber(routeId) || null,
           routeId,
@@ -945,15 +967,16 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
 
     const stus = tripUpdate.stopTimeUpdate;
 
-    // Find ALL stops within radius that have valid departure times.
-    // When a route number is specified, use 500m (same route, wider search).
-    // V5.4.8: 300m without route filter — wide enough for intersection stops,
-    // narrow enough to avoid parallel-road false matches (~300m+ away).
-    // Closest-route logic at end of function disambiguates multiple routes.
+    // v5.9.0 (T3 / B3): Cap the search radius regardless of targetRouteNumber.
+    // The v5.4.8 widening to 500 m for route-filtered searches allowed departures
+    // from nearby-but-wrong physical stops (e.g. a parallel-street stop served
+    // by the same route number) to leak into the result set. The 500 m was a
+    // heuristic for fallback-coords usage and should never exceed baseRadius.
     // V5.5.2: 600m when using fallback coordinates (home, not stop) to compensate
     // for the offset between home and the actual boarding location.
-    const baseRadius = usingFallbackCoords ? 600 : 300;
-    const searchRadius = targetRouteNumber ? 500 : baseRadius;
+    // V5.4.8: 300m stop-centred — wide enough for intersection stops, narrow
+    // enough to avoid parallel-road false matches.
+    const searchRadius = usingFallbackCoords ? 600 : 300;
     const candidates = [];
     for (let i = 0; i < stus.length; i++) {
       const feedStopId = String(stus[i].stopId);
@@ -971,8 +994,12 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
         // Tram GTFS-RT uses predicted times (delay already included) — no offset needed
         const depMs = (depTime.low || depTime) * 1000;
         const mins = Math.round((depMs - nowMs) / 60000);
-        if (mins >= -2 && mins <= 120) {
-          candidates.push({ stu: stus[i], dist, depMs, mins });
+        // v5.9.0 (T9 / B14): Plug the 5th past-departure path. v5.8.1 C3 fixed
+        // 4 predicates but missed this coord-proximity loop. Align to `> 0`.
+        if (mins > 0 && mins <= 120) {
+          // T3: preserve the physical stop ID so downstream code can audit
+          // which stop each tram came from (closes B11).
+          candidates.push({ stu: stus[i], dist, depMs, mins, stopIdResolved: feedStopId });
         }
       }
     }
@@ -1037,6 +1064,7 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
           isDelayed: false,
           isLive: true,
           source: 'gtfs-rt-coord',
+          stopIdResolved: null, // no matched stop with coords in this branch
           _matchDist: searchRadius
         });
       }
@@ -1140,6 +1168,7 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
       isDelayed: delay > 60,
       isLive: true,
       source: interpolatedSource ? 'gtfs-rt-interpolated' : 'gtfs-rt-coord',
+      stopIdResolved: best.stu?.stopId ? String(best.stu.stopId) : null,
       _matchDist: best.dist  // Used for closest-route preference below
     });
   }

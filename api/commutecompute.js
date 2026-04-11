@@ -17,11 +17,13 @@
 
 import { getDepartures, getDisruptions, getWeather, METRO_LINE_NAMES } from '../src/services/opendata-client.js';
 import CommuteCompute from '../src/engines/commute-compute.js';
-import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops } from '../src/data/gtfs-stop-names.js';
+import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops, findNearestStopsMultiple } from '../src/data/gtfs-stop-names.js';
 import { VIC_METRO_STATIONS, VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
 import { haversine } from '../src/utils/haversine.js';
-import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop } from '../src/data/kv-preferences.js';
+import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation } from '../src/data/kv-preferences.js';
 import { renderFullDashboard, renderFullScreenBMP, DISPLAY_DIMENSIONS } from '../src/services/ccdash-renderer.js';
+import { formatLegTitle } from '../src/services/leg-title-formatter.js';
+import { getScenario, getScenarioNames } from '../src/services/journey-scenarios.js';
 import DepartureConfidence from '../src/engines/departure-confidence.js';
 import LifestyleContext from '../src/engines/lifestyle-context.js';
 import SleepOptimiser from '../src/engines/sleep-optimiser.js';
@@ -1334,78 +1336,34 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
     }
   }
 
+  // v5.9.0 (T13 / N16): Tomorrow-commute disambiguation on rendered times.
+  // When the current cycle is showing tomorrow's commute (the user has
+  // already missed today's target arrival), every departTime in the leg
+  // list refers to a time tomorrow — NOT today. Append a +1 marker so
+  // the rendered AM/PM time is unambiguous ("7:45am+1" reads as
+  // "7:45am tomorrow"). The affix is stripped by the renderer if the
+  // layout cannot fit it; the marker is short enough to fit the time box.
+  if (options.isTomorrowCommute) {
+    for (const l of legs) {
+      if (l.departTime && typeof l.departTime === 'string' && !l.departTime.includes('+1')) {
+        l.departTime = l.departTime + '+1';
+      }
+    }
+  }
+
   return legs;
 }
 
 /**
- * Build leg title with actual location names (v1.18 fix)
+ * Build leg title with actual location names.
+ *
+ * v5.9.0 (T11): Thin wrapper around the shared formatLegTitle module.
+ * See src/services/leg-title-formatter.js for the canonical implementation.
+ * Kept as a function here so existing call sites at line 920 etc. don't
+ * change.
  */
 function buildLegTitle(leg) {
-  // Capitalize first letter helper
-  const cap = (s) => s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
-
-  // Extract short name from address (e.g., "Norman South Yarra, Toorak Road" → "Norman")
-  const extractName = (location) => {
-    if (!location) return null;
-    // If it has a name field, use it
-    if (location.name) return location.name;
-    // If it's a string address, extract first part before comma
-    if (typeof location === 'string') {
-      const parts = location.split(',');
-      return parts[0]?.trim() || location;
-    }
-    // If it has address field, extract name from it
-    if (location.address) {
-      const parts = location.address.split(',');
-      return parts[0]?.trim() || location.address;
-    }
-    return null;
-  };
-
-  switch (leg.type) {
-    case 'walk': {
-      const dest = leg.to || leg.destination?.name;
-      // Use actual destination name if available
-      if (leg.destinationName) return `Walk to ${leg.destinationName}`;
-      if (dest === 'cafe' && leg.cafeName) return `Walk to ${leg.cafeName}`;
-      if (dest === 'cafe') return 'Walk to Cafe';
-      if (dest === 'work') return `Walk to ${leg.workName || 'Office'}`;
-      if (dest?.toLowerCase() === 'tram stop' && leg.stopName) return `Walk to ${leg.stopName}`;
-      if ((dest?.toLowerCase() === 'train platform' || dest?.toLowerCase() === 'station') && leg.stationName) return `Walk to ${leg.stationName}`;
-      if (dest?.toLowerCase() === 'tram stop') return 'Walk to Tram Stop';
-      if (dest?.toLowerCase() === 'train platform' || dest?.toLowerCase() === 'station') return `Walk to ${leg.stationName || 'Station'}`;
-      // Use stationName/stopName if available before falling back to generic dest
-      if (leg.stationName) return `Walk to ${leg.stationName}`;
-      if (leg.stopName) return `Walk to ${cleanStopName(leg.stopName)}`;
-      return `Walk to ${cap(dest) || 'Station'}`;
-    }
-    case 'coffee': {
-      // Extract cafe name from location data
-      const cafeName = extractName(leg.location) ||
-                       leg.cafeName ||
-                       leg.name ||
-                       'Cafe';
-      return `Coffee at ${cafeName}`;
-    }
-    case 'train': {
-      // V5.5.18: Prefer GTFS-RT destination (accounts for disruption overrides)
-      const destName = leg.destinationName || leg.destination?.name || 'City';
-      const line = leg.lineName || '';
-      return line ? `${line} to ${destName}` : `Train to ${destName}`;
-    }
-    case 'tram': {
-      const num = leg.routeNumber ? `Route ${leg.routeNumber}` : (leg.lineName || 'Tram');
-      const destName = leg.destination?.name || 'City';
-      return `${num} to ${destName}`;
-    }
-    case 'bus': {
-      const num = leg.routeNumber ? `Bus ${leg.routeNumber}` : 'Bus';
-      const destName = leg.destination?.name || 'City';
-      return `${num} to ${destName}`;
-    }
-    default:
-      return leg.title || 'Continue';
-  }
+  return formatLegTitle(leg);
 }
 
 /**
@@ -1622,13 +1580,31 @@ function findMatchingDeparture(leg, transitData, nowMs = Date.now()) {
       if (dirMatches.length > 0) {
         matchedDepartures = dirMatches;
       } else {
-        // Accept any citybound train rather than returning null —
-        // trains are running through different tunnel, not "not running"
+        // v5.9.0 (T12 / N15): Terminus-station direction semantics.
+        // The previous fallback re-applied the same direction filter,
+        // which was a no-op — if the primary filter returned 0 it always
+        // returned 0 the second time. The real problem: leg.isCitybound
+        // is derived from the destName heuristic (matches a city-station
+        // token or not). When home station is a terminus, ALL trains at
+        // that station travel in one direction regardless of destName,
+        // and the heuristic can produce a direction that disagrees with
+        // the live feed.
+        // Correct fallback: invert the direction and retry. If the
+        // inverted direction matches live data, trust the live feed
+        // over the destName heuristic. If neither direction produces a
+        // match, return null as before.
         const allDir = departures.filter(d => d.isCitybound === leg.isCitybound);
         if (allDir.length > 0) {
           matchedDepartures = allDir;
         } else {
-          return null;
+          const invertedDir = departures.filter(d => d.isCitybound === !leg.isCitybound);
+          if (invertedDir.length > 0) {
+            matchedDepartures = invertedDir;
+            // Also correct the leg flag so the filter downstream is consistent
+            leg.isCitybound = !leg.isCitybound;
+          } else {
+            return null;
+          }
         }
       }
     }
@@ -2609,13 +2585,44 @@ export default async function handler(req, res) {
     // Load preferred tram route for consistent display (pinned by user)
     let preferredTramRoute = null;
     try { preferredTramRoute = await getPreferredTramRoute(); } catch (e) {}
-    // V5.6.6: Invalidate stale preferred route when the tram stop changes.
-    // preferredTramRoute is meaningless for a different stop — clear KV so auto-detection reruns.
+    // v5.9.0 (T2 / B2): Strengthened invalidation. A preferredTramRoute is
+    // only meaningful when paired with a preferredTramStop at the SAME stop
+    // the engine is currently using. Any of the following make it stale:
+    //   (a) no storedTramStop paired with the route (e.g. set by a legacy
+    //       path that never paired the stop)
+    //   (b) storedTramStop differs from the current engine tramStopId
+    //   (c) storedTramStop present but current tramStopId is null
+    // In any of these cases, drop the preference AND wipe the KV entry so
+    // the next API call runs a clean detection pass.
     const storedTramStop = await getPreferredTramStop().catch(() => null);
-    if (storedTramStop && tramStopId && String(storedTramStop) !== String(tramStopId)) {
+    const prefRouteIsStale = preferredTramRoute && (
+      !storedTramStop ||
+      !tramStopId ||
+      String(storedTramStop) !== String(tramStopId)
+    );
+    if (prefRouteIsStale) {
       preferredTramRoute = null;
       setPreferredTramRoute(null).catch(() => {});
       setPreferredTramStop(null).catch(() => {});
+    }
+
+    // v5.9.0 (T6 / B8): Preferred train line stability lock.
+    // Mirrors the tram lock. The train leg title flipped between the detected line name
+    // and a generic "Train" label on consecutive renders because there was no
+    // equivalent train-line cache. The lock stores { line, station } in KV
+    // and is invalidated using the same staleness rules as the tram lock.
+    let preferredTrainLine = null;
+    try { preferredTrainLine = await getPreferredTrainLine(); } catch (e) {}
+    const storedTrainStation = await getPreferredTrainStation().catch(() => null);
+    const prefLineIsStale = preferredTrainLine && (
+      !storedTrainStation ||
+      !trainStopId ||
+      String(storedTrainStation) !== String(trainStopId)
+    );
+    if (prefLineIsStale) {
+      preferredTrainLine = null;
+      setPreferredTrainLine(null).catch(() => {});
+      setPreferredTrainStation(null).catch(() => {});
     }
 
     // Auto-detect work-side stop IDs for train destination resolution
@@ -2840,6 +2847,46 @@ export default async function handler(req, res) {
 
     const transitData = { trains, trams, buses, ferries, disruptions };
 
+    // v5.9.0 (T6 / B8): Train-line stability lock — apply after train fetch.
+    // Priority cascade (mirrors the tram lock at lines ~3260+ but simpler
+    // because trains don't have the multi-route-at-intersection problem):
+    //   P1: live-detected dominant line at the current trainStopId
+    //   P2: preferredTrainLine from KV (only if live data contains at least
+    //       one matching departure on that line at the current station)
+    //   P3: trainLeg.lineName as it was set by the route engine
+    //   P4: null (buildLegTitle falls back to generic "Train")
+    if (trainStopId && trains && trains.length > 0) {
+      const liveLineCounts = {};
+      for (const t of trains) {
+        const ln = t.lineName || t.destination;
+        if (ln && t.isLive) liveLineCounts[ln] = (liveLineCounts[ln] || 0) + 1;
+      }
+      const liveEntries = Object.entries(liveLineCounts).sort((a, b) => b[1] - a[1]);
+      const dominantLiveLine = liveEntries[0]?.[0] || null;
+
+      let selectedTrainLine = null;
+      if (dominantLiveLine) {
+        selectedTrainLine = dominantLiveLine;
+        // Persist the fresh lock paired with the current station
+        setPreferredTrainLine(dominantLiveLine).catch(() => {});
+        setPreferredTrainStation(trainStopId).catch(() => {});
+        preferredTrainLine = dominantLiveLine;
+      } else if (preferredTrainLine) {
+        // Only trust the stored lock if it still appears in live data
+        const lockHasData = trains.some(t => t.isLive && (t.lineName === preferredTrainLine || t.destination === preferredTrainLine));
+        if (lockHasData) selectedTrainLine = preferredTrainLine;
+      }
+      if (selectedTrainLine && trainLeg && !trainLeg.lineName) {
+        trainLeg.lineName = selectedTrainLine;
+      }
+    } else if (trainLeg && !trainLeg.lineName && preferredTrainLine) {
+      // No live data this cycle — fall back to the KV lock if the stored
+      // station matches the current engine station (staleness already
+      // checked above). This is what prevents the line-name-to-"Train"
+      // title flip between consecutive renders.
+      trainLeg.lineName = preferredTrainLine;
+    }
+
     // V5.5.18: Detect City Loop disruption from service alerts.
     // V5.6.1: Hoisted to outer scope so buildJourneyLegs can use it for timetable fallback.
     const cityLoopClosed = userState === 'VIC' && disruptions.length > 0 && disruptions.some(d => {
@@ -2873,14 +2920,35 @@ export default async function handler(req, res) {
     // count is a service characteristic, not a distance measurement.
     if (trams.length > 0) {
       let selectedRoute = null;
-      // V5.6.5: Admin override is authoritative; KV auto-detection is fallback.
-      // Admin-configured route (tramRouteOverride) always wins. When no admin override,
-      // KV-locked route is used (same non-determinism protection as before).
-      const authorityRoute = tramRouteOverride || preferredTramRoute;
-      if (authorityRoute) {
-        selectedRoute = authorityRoute;
+      let selectionBranch = null;
+      // v5.9.0 (T2 / B1): Priority cascade for tram route selection.
+      // The v5.8.2 authority short-circuit (`tramRouteOverride || preferredTramRoute`)
+      // trusted stored state WITHOUT verifying the stored route had live departures
+      // at the CURRENT stop. That let a stale preferredTramRoute survive even when
+      // the engine had moved to a different stop where that route does not run.
+      //
+      // New cascade (most-authoritative FIRST, but always gated on live data):
+      //   P1: tramRouteOverride (admin hard-pin) — still wins ONLY if live data
+      //       contains at least one departure matching the override at the
+      //       current stop. Otherwise we fall through (a user's stale pin
+      //       cannot override reality).
+      //   P2: preferredTramRoute (from KV, validated not-stale by T2 above)
+      //       — wins ONLY if live data contains a matching departure at the
+      //       current stop.
+      //   P3: Frequency-based detection across detectedTramRoutes
+      //       (journey-context filtered list).
+      //   P4: Route engine's planned route (tramRouteNum) if live data present.
+      //   P5: Most-frequent from the entire feed (last resort).
+      const hasLiveForRoute = (rn) => trams.some(t => t.isLive && t.routeNumber?.toString() === rn.toString());
+
+      if (tramRouteOverride && hasLiveForRoute(tramRouteOverride)) {
+        selectedRoute = tramRouteOverride;
+        selectionBranch = 'admin-override';
       }
-      // Frequency-based detection: only when no locked route or locked route unavailable
+      if (!selectedRoute && preferredTramRoute && hasLiveForRoute(preferredTramRoute)) {
+        selectedRoute = preferredTramRoute;
+        selectionBranch = 'kv-preferred';
+      }
       if (!selectedRoute && detectedTramRoutes.length > 0) {
         let bestRoute = null;
         let bestCount = 0;
@@ -2893,23 +2961,17 @@ export default async function handler(req, res) {
         }
         if (bestRoute) {
           selectedRoute = bestRoute;
-          // Store to KV for persistence across calls
+          selectionBranch = 'frequency-detected';
+          // Store to KV for persistence across calls (replaces any stale entry)
           setPreferredTramRoute(bestRoute).catch(() => {});
           setPreferredTramStop(tramStopId).catch(() => {});
           preferredTramRoute = bestRoute;
         }
       }
-      // Priority 1: Route engine's planned route
-      if (!selectedRoute && tramRouteNum) {
-        const engineRouteHasData = trams.some(t => t.isLive && t.routeNumber?.toString() === tramRouteNum.toString());
-        if (engineRouteHasData) selectedRoute = tramRouteNum;
+      if (!selectedRoute && tramRouteNum && hasLiveForRoute(tramRouteNum)) {
+        selectedRoute = tramRouteNum;
+        selectionBranch = 'engine-planned';
       }
-      // Priority 2: preferredTramRoute from Redis (stable when detection unavailable)
-      if (!selectedRoute && preferredTramRoute) {
-        const prefRouteHasData = trams.some(t => t.isLive && t.routeNumber?.toString() === preferredTramRoute.toString());
-        if (prefRouteHasData) selectedRoute = preferredTramRoute;
-      }
-      // Priority 3: Most-frequent from entire feed (last resort)
       if (!selectedRoute) {
         const routeCounts = {};
         for (const t of trams) {
@@ -2917,6 +2979,12 @@ export default async function handler(req, res) {
         }
         const topRoute = Object.entries(routeCounts).sort((a, b) => b[1] - a[1])[0];
         selectedRoute = topRoute ? topRoute[0] : trams.find(t => t.routeNumber && t.isLive)?.routeNumber;
+        if (selectedRoute) selectionBranch = 'feed-majority';
+      }
+      // T2 audit line: record which branch fired for later diagnosis. Uses
+      // setDeviceStatus (structured KV log) — never console.log per Section 1.1.
+      if (selectionBranch && typeof setDeviceStatus === 'function') {
+        setDeviceStatus({ tramRouteSelectionBranch: selectionBranch, tramRouteSelected: selectedRoute }).catch(() => {});
       }
       if (selectedRoute) {
         tramApiOptions.routeNumber = selectedRoute;
@@ -3439,6 +3507,25 @@ export default async function handler(req, res) {
         trainError: trains?._feedInfo?.error || null,
         tramError: trams?._feedInfo?.error || null,
         busError: buses?._feedInfo?.error || null,
+        // v5.9.0 (T7 / B9): Expose the raw home coords and top-3 candidate
+        // stations (with computed distances) so drift between what the user
+        // expects and what findNearestStops returns is immediately visible.
+        // The founder previously saw Hawksburn picked over South Yarra for
+        // an address where SYR is ~5× closer — this field makes the cause
+        // reproducible and independently verifiable from the admin panel.
+        homeCoords: (locations?.home?.lat && locations?.home?.lon)
+          ? { lat: Number(locations.home.lat.toFixed(6)), lon: Number(locations.home.lon.toFixed(6)) }
+          : null,
+        nearestTrainCandidates: (locations?.home?.lat && locations?.home?.lon)
+          ? (findNearestStopsMultiple(locations.home.lat, locations.home.lon, { count: 3 }).train || [])
+              .map(s => ({ id: s.id, name: s.name, distanceM: s.distance }))
+          : null,
+        nearestTramCandidates: (locations?.home?.lat && locations?.home?.lon)
+          ? (findNearestStopsMultiple(locations.home.lat, locations.home.lon, { count: 3 }).tram || [])
+              .map(s => ({ id: s.id, name: s.name, distanceM: s.distance }))
+          : null,
+        preferredTrainLine: preferredTrainLine || null,
+        tramSelectionBranch: null, // populated by T2 audit line via setDeviceStatus
         // Feed staleness: seconds since GTFS-RT data was fetched
         feed_age_seconds: Math.round((now.getTime() - (trains?._feedInfo?.fetchTime || trams?._feedInfo?.fetchTime || now.getTime())) / 1000)
       },

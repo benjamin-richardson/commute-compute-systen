@@ -4526,6 +4526,36 @@ for (const route of alternatives) {
 
 Transit leg subtitles MUST include both the origin (boarding) stop name and the destination (alighting) stop name when available. Format: `OriginStop → DestStop`. Generic fallback names ("Station", "Tram Stop", "Bus Stop") MUST be filtered using the existing `isGenericName()` check. The destination name comes from `leg.destination?.name`, populated by the automated stop resolution in `api/commutecompute.js`.
 
+### 23.13 No Hardcoded Timing Literals in Engine Route Templates (v5.9.0)
+
+**[CRITICAL]:** The CommuteCompute™ engine MUST NOT embed numeric timing literals in any route template, fallback, or leg builder. Every leg duration MUST be derived from real per-user data — there is no valid reason for a literal like `totalMinutes: 35` or `minutes: 6` to appear adjacent to a tram, train, or bus leg definition.
+
+**Background:** Prior to v5.9.0, `src/engines/commute-compute.js::getHardcodedRoutes()` contained 28 timing literals embedded in 6 route templates (`totalMinutes: 35`, `tram minutes: 6`, `train minutes: 8`, …). These literals assumed a Melbourne-CBD commute pattern and produced incorrect totals for any user with a unique commute. The founder directive closing this gap (2026-04-11) mandated removal.
+
+**Required replacement — `src/engines/dynamic-routes.js`:**
+- **Walk legs**: haversine distance between lat/lon coordinates, divided by a configured walking speed (default `WALKING_SPEED_M_PER_MIN = 80` m/min, Victorian Department of Transport planning default). `minutes = ceil(distance_m / speed_m_per_min)`.
+- **Transit legs**: GTFS static `stop_times.txt` lookup when available (optional injected helper); otherwise geodesic fallback using per-mode Victorian PTV service-standard averages: `tram = 15 km/h`, `train = 45 km/h`, `bus = 20 km/h`. These constants are mode characteristics, NOT location-specific, and are the ONLY timing constants permitted outside the walking-speed default.
+- **Coffee legs**: `COFFEE_DURATION_MINUTES = 5` (user experience duration, overridable via `locations.cafe.dwellMinutes`). Not a commute literal.
+- **Aggregation**: raw (unrounded) minutes are summed across legs, and `Math.ceil` is applied ONCE at the route-total boundary. Per-leg `Math.round` is prohibited in dynamic-routes.js because it compounds rounding error across the journey (v5.9.0 T14, closes N17).
+
+**Allowlist — acceptable universal constants:**
+
+| Constant | Value | Source | Why it's permitted |
+|---|---|---|---|
+| `WALKING_SPEED_M_PER_MIN` | 80 (1.33 m/s) | Victorian DoT planning default | Physical property of the user, not the place |
+| `MODE_AVERAGE_SPEEDS_KMH.tram` | 15 | Victorian PTV service standard | Mode characteristic, not route-specific |
+| `MODE_AVERAGE_SPEEDS_KMH.train` | 45 | Victorian PTV service standard | Mode characteristic, not route-specific |
+| `MODE_AVERAGE_SPEEDS_KMH.bus` | 20 | Victorian PTV service standard | Mode characteristic, not route-specific |
+| `COFFEE_DURATION_MINUTES` | 5 | User experience default | Not commute-related; overridable per user |
+
+**Prohibited (rejected in review):**
+- Any `totalMinutes: N` literal in route template definitions.
+- Any `minutes: N` literal inside a leg definition where N represents a travel time.
+- Any hardcoded route patterns that assume a specific line, terminus, or CBD destination.
+- Suburb-derived fallback stop names (already prohibited by N2-guard in v5.8.2; reinforced here).
+
+**Enforcement:** The comprehensive compliance audit greps for `totalMinutes:\s*\d+` and `minutes:\s*\d+` patterns in `src/engines/*.js` and `api/commutecompute.js` and fails on any match outside the allowlist file (`src/engines/dynamic-routes.js`). Add new template shapes to `ROUTE_TEMPLATE_SHAPES` in that file — never add new literals.
+
 ---
 
 ## Section 24: System Architecture Principles (MANDATORY)

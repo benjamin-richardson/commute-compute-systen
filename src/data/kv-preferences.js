@@ -36,7 +36,12 @@ const KEYS = {
   STATION_OVERRIDES: 'cc:station_overrides',  // User station preference overrides
   PREFERRED_TRAM_ROUTE: 'cc:preferred_tram_route',  // Pinned tram route number for consistency
   PREFERRED_TRAM_STOP: 'cc:preferred_tram_stop',    // Stop ID paired with preferred route (for stale-route detection)
-  PREFERRED_TRAM_ROUTES: 'cc:preferred_tram_routes' // Ordered list of preferred tram route numbers (e.g. ['12', '109'])
+  PREFERRED_TRAM_ROUTES: 'cc:preferred_tram_routes', // Ordered list of preferred tram route numbers (e.g. ['12', '109'])
+  // v5.9.0 (T6 / B8): train-line stability lock — mirrors the tram lock
+  // structure. preferredTrainLine is paired with preferredTrainStation so
+  // a lock from one station does not carry over to another.
+  PREFERRED_TRAIN_LINE: 'cc:preferred_train_line',
+  PREFERRED_TRAIN_STATION: 'cc:preferred_train_station'
 };
 
 // In-memory fallback for local development (no KV configured)
@@ -509,6 +514,44 @@ export async function getPreferredTramRoutes() {
   return await get(KEYS.PREFERRED_TRAM_ROUTES);
 }
 
+// ========================================================================
+// v5.9.0 (T6 / B8): Preferred train line stability lock
+// ========================================================================
+
+/**
+ * Get the pinned train line name (from the last good live detection).
+ * Paired with getPreferredTrainStation — a lock set at one station is
+ * only trusted when the current engine station matches.
+ * @returns {Promise<string|null>} Line name string or null
+ */
+export async function getPreferredTrainLine() {
+  return await get(KEYS.PREFERRED_TRAIN_LINE);
+}
+
+/**
+ * Set (or clear) the pinned train line name.
+ * @param {string|null} lineName - Line name or null to clear
+ */
+export async function setPreferredTrainLine(lineName) {
+  return await set(KEYS.PREFERRED_TRAIN_LINE, lineName);
+}
+
+/**
+ * Get the station ID paired with the preferred train line.
+ * @returns {Promise<string|null>}
+ */
+export async function getPreferredTrainStation() {
+  return await get(KEYS.PREFERRED_TRAIN_STATION);
+}
+
+/**
+ * Set (or clear) the station ID paired with the preferred train line.
+ * @param {string|null} stationId
+ */
+export async function setPreferredTrainStation(stationId) {
+  return await set(KEYS.PREFERRED_TRAIN_STATION, stationId);
+}
+
 /**
  * Set the ordered list of preferred tram route numbers.
  * @param {string[]|null} routes - ordered route numbers, or null to clear
@@ -541,5 +584,9 @@ export default {
   setPreferredTramStop,
   getPreferredTramRoutes,
   setPreferredTramRoutes,
+  getPreferredTrainLine,
+  setPreferredTrainLine,
+  getPreferredTrainStation,
+  setPreferredTrainStation,
   KEYS
 };
