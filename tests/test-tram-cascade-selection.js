@@ -30,6 +30,18 @@ import {
   processCoordIdentityMatch,
   TRAM_COORD_IDENTITY_RADIUS_METRES
 } from '../src/services/opendata-client.js';
+import { VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
+
+// v5.9.5 (AA7): pick a real static stop entry from the dataset for tests
+// that need lookupTramStop to successfully resolve. Using the first entry
+// by array position avoids hardcoding any specific stop ID or name in the
+// test logic — per §1.1 the test fixture is generic. The coordinate here
+// is whatever the first entry of the static dataset happens to be; if
+// that ordering ever changes, the test still exercises the same logic.
+const REAL_STOP = VIC_TRAM_STOPS_WITH_COORDS[0];
+const REAL_STOP_ID = REAL_STOP.id;
+const REAL_STOP_LAT = REAL_STOP.lat;
+const REAL_STOP_LON = REAL_STOP.lon;
 
 // ============================================================================
 // Synthetic GTFS-RT feed helpers
@@ -468,3 +480,189 @@ describe('selectTramRoute — v5.9.4 Z2 KV write-once + stop-level gate', () => 
     assert.deepEqual(result.kvWrite, { route: 'ROUTE_A', stop: STOP_1 });
   });
 });
+
+// ============================================================================
+// v5.9.5 (AA7): Regression tests for AA1/AA2/AA3 fixes
+// ============================================================================
+
+describe('processCoordIdentityMatch — v5.9.5 AA1 (nearest-wins depTime validation)', () => {
+  const futureTs = () => Math.floor(Date.now() / 1000) + 300; // 5 min future
+  const pastTs = () => Math.floor(Date.now() / 1000) - 300;   // 5 min past
+
+  it('recovers when a trip has an earlier stu with no depTime AND a valid stu at the same stop id', () => {
+    // Pre-AA1: processCoordIdentityMatch's inner loop set matchedStu on
+    // distance alone. If the trip's first stu within the radius had no
+    // depTime, the function bailed on the whole trip, discarding later
+    // valid stus. Post-AA1: per-stu validation inside the inner loop
+    // means the invalid stu is skipped and the loop continues to the
+    // next one, finding the valid stu.
+    const feed = {
+      entity: [{
+        id: 'trip_A',
+        tripUpdate: {
+          trip: { tripId: 'trip_A', routeId: 'ROUTE_X' },
+          stopTimeUpdate: [
+            // First stu: same physical stop, BUT no depTime → was blocking
+            { stopId: REAL_STOP_ID /* , no departure/arrival field */ },
+            // Second stu: same physical stop, valid future depTime
+            { stopId: REAL_STOP_ID, departure: { time: { low: futureTs() }, delay: 0 } }
+          ]
+        }
+      }]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {});
+    assert.equal(result.matchedTripCount, 1,
+      'Trip must be matched via the valid second stu');
+    assert.equal(result.departures.length, 1);
+    assert.equal(result.feedStopIdsResolved.length, 1);
+  });
+
+  it('recovers when the nearest stu has a past depTime AND a valid stu exists later', () => {
+    // Edge case: two stus both within radius (both resolve the same
+    // physical stop), the first with past depTime, the second with
+    // future depTime. Pre-AA1 picked the past one (by first-seen) and
+    // bailed. Post-AA1 skips the past one and matches the future one.
+    const feed = {
+      entity: [{
+        id: 'trip_B',
+        tripUpdate: {
+          trip: { tripId: 'trip_B', routeId: 'ROUTE_Y' },
+          stopTimeUpdate: [
+            { stopId: REAL_STOP_ID, departure: { time: { low: pastTs() }, delay: 0 } },
+            { stopId: REAL_STOP_ID, departure: { time: { low: futureTs() }, delay: 0 } }
+          ]
+        }
+      }]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {});
+    assert.equal(result.matchedTripCount, 1,
+      'The second (future) stu must win after the first (past) is rejected');
+    assert.ok(result.departures[0].minutes >= 0);
+  });
+
+  it('returns 0 when ALL stus within radius are invalid, AND divergenceReport records reasons', () => {
+    // Trip has only invalid stus (no depTime or past). T4 correctly
+    // returns 0. With knownMatchedTripIds supplied, the divergence
+    // report records the rejection reasons so Agent A can diagnose.
+    const feed = {
+      entity: [{
+        id: 'trip_C',
+        tripUpdate: {
+          trip: { tripId: 'trip_C', routeId: 'ROUTE_Z' },
+          stopTimeUpdate: [
+            { stopId: REAL_STOP_ID /* no dep */ },
+            { stopId: REAL_STOP_ID, departure: { time: { low: pastTs() }, delay: 0 } }
+          ]
+        }
+      }]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {
+      knownMatchedTripIds: new Set(['trip_C'])
+    });
+    assert.equal(result.matchedTripCount, 0,
+      'No valid stu within radius → trip correctly unmatched');
+    assert.ok(result.divergenceReport, 'divergenceReport must be populated when knownMatchedTripIds is supplied');
+    assert.equal(result.divergenceReport.knownTripsCount, 1);
+    assert.equal(result.divergenceReport.byTrip.length, 1);
+    const entry = result.divergenceReport.byTrip[0];
+    assert.equal(entry.matched, false);
+    // Both 'no-dep-time' and 'past-time' are LEGITIMATE rejection reasons
+    // (not BLOCKING per §23.15 v5.9.5 AA3). The report MUST capture them.
+    assert.ok(entry.rejectionReasons.includes('no-dep-time') || entry.rejectionReasons.includes('past-time'),
+      'Rejection reasons must include no-dep-time or past-time for this fixture');
+  });
+});
+
+describe('processCoordIdentityMatch — v5.9.5 AA3 (divergence telemetry)', () => {
+  it('divergenceReport is null when knownMatchedTripIds is not supplied', () => {
+    const feed = {
+      entity: [{
+        id: 'trip_A',
+        tripUpdate: {
+          trip: { tripId: 'trip_A', routeId: 'ROUTE_X' },
+          stopTimeUpdate: [
+            { stopId: REAL_STOP_ID, departure: { time: { low: Math.floor(Date.now() / 1000) + 300 }, delay: 0 } }
+          ]
+        }
+      }]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {});
+    assert.equal(result.divergenceReport, null,
+      'divergenceReport must be null when caller did not supply knownMatchedTripIds');
+  });
+
+  it('divergenceReport records matched=true when T4 finds the known trip', () => {
+    const feed = {
+      entity: [{
+        id: 'trip_A',
+        tripUpdate: {
+          trip: { tripId: 'trip_A', routeId: 'ROUTE_X' },
+          stopTimeUpdate: [
+            { stopId: REAL_STOP_ID, departure: { time: { low: Math.floor(Date.now() / 1000) + 300 }, delay: 0 } }
+          ]
+        }
+      }]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {
+      knownMatchedTripIds: new Set(['trip_A'])
+    });
+    assert.equal(result.matchedTripCount, 1);
+    assert.equal(result.divergenceReport.knownTripsCount, 1);
+    assert.equal(result.divergenceReport.byTrip[0].matched, true);
+    assert.deepEqual(result.divergenceReport.byTrip[0].rejectionReasons, []);
+  });
+
+  it('divergenceReport records matched=false with reason=not-seen when trip id absent from feed', () => {
+    const feed = {
+      entity: [{
+        id: 'trip_OTHER',
+        tripUpdate: {
+          trip: { tripId: 'trip_OTHER', routeId: 'ROUTE_X' },
+          stopTimeUpdate: [
+            { stopId: REAL_STOP_ID, departure: { time: { low: Math.floor(Date.now() / 1000) + 300 }, delay: 0 } }
+          ]
+        }
+      }]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {
+      knownMatchedTripIds: new Set(['trip_MISSING'])
+    });
+    assert.equal(result.divergenceReport.knownTripsCount, 1);
+    const entry = result.divergenceReport.byTrip.find(e => e.tripId === 'trip_MISSING');
+    assert.ok(entry, 'Missing trip id must appear in divergenceReport');
+    assert.equal(entry.matched, false);
+    assert.ok(entry.rejectionReasons.includes('not-seen'),
+      'Rejection reason must be not-seen for a trip id absent from feed');
+  });
+});
+
+describe('processCoordIdentityMatch — v5.9.5 semantics still hold for all v5.9.4 invariants', () => {
+  it('still scans all routes regardless of targetRouteNumber (Z1 invariant preserved)', () => {
+    // Regression check: AA1 did not re-introduce the route filter.
+    const feed = {
+      entity: [
+        {
+          id: 'trip_A',
+          tripUpdate: {
+            trip: { tripId: 'trip_A', routeId: 'ROUTE_A' },
+            stopTimeUpdate: [{ stopId: 'fsid_alpha', departure: { time: { low: Math.floor(Date.now() / 1000) + 300 }, delay: 0 } }]
+          }
+        },
+        {
+          id: 'trip_B',
+          tripUpdate: {
+            trip: { tripId: 'trip_B', routeId: 'ROUTE_B' },
+            stopTimeUpdate: [{ stopId: 'fsid_beta', departure: { time: { low: Math.floor(Date.now() / 1000) + 600 }, delay: 0 } }]
+          }
+        }
+      ]
+    };
+    const result = processCoordIdentityMatch(feed, REAL_STOP_LAT, REAL_STOP_LON, 1, {
+      targetRouteNumber: 'ROUTE_A'
+    });
+    // Both trips must be iterated (both stops appear in sampleLookups/totalUniqueFeedStopIds)
+    assert.equal(result.totalUniqueFeedStopIds, 2,
+      'Both trips must be scanned regardless of targetRouteNumber (Z1 invariant)');
+  });
+});
+

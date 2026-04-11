@@ -404,6 +404,13 @@ export async function getDepartures(stopId, routeType, options = {}) {
 
     // Process GTFS-RT TripUpdates - try stop-level match first
     const departures = processGtfsRtDepartures(feed, stopId, routeType, state);
+    // v5.9.5 (AA2): capture T1's exact-match count BEFORE any later tier
+    // pushes additional departures. The stop-level cascade entry must
+    // report ONLY T1's count, not the conflated T1+T2 total (which the
+    // v5.9.3/v5.9.4 unshift at line ~588 was doing). See
+    // DEVELOPMENT-RULES.md §23.15 (v5.9.5 update) for the rationale and
+    // tests/test-tram-cascade-selection.js for the accounting invariant.
+    const t1ExactMatchCount = departures.length;
 
     // V15.0: Attach diagnostic info for debugging GTFS-RT feed coverage
     const feedEntityCount = feed.entity?.length || 0;
@@ -509,6 +516,16 @@ export async function getDepartures(stopId, routeType, options = {}) {
         ? { lat: options.lat, lon: options.lon }
         : lookupTramStop(String(stopId));
       if (coordsForStop?.lat && coordsForStop?.lon) {
+        // v5.9.5 (AA3): collect the tripIds that T1 and/or T2 already
+        // matched, and pass them to coord-identity as knownMatchedTripIds.
+        // This lets T4 record a cross-tier divergence report: for each
+        // trip T1/T2 matched, T4 notes whether it also matched AND (if
+        // not) the rejection reason. §23.15 requires this symmetry —
+        // the coord-identity tier should find the same trips stop-level
+        // found, and any divergence is a flag worth surfacing.
+        const knownMatchedTripIds = new Set(
+          departures.map(d => d.tripId).filter(Boolean)
+        );
         const identityResult = processCoordIdentityMatch(
           feed,
           coordsForStop.lat,
@@ -516,7 +533,8 @@ export async function getDepartures(stopId, routeType, options = {}) {
           routeType,
           {
             identityRadiusMetres: options.identityRadiusMetres ?? TRAM_COORD_IDENTITY_RADIUS_METRES,
-            targetRouteNumber: options.routeNumber || null
+            targetRouteNumber: options.routeNumber || null,
+            knownMatchedTripIds
           }
         );
         cascadeAttempts.push({
@@ -528,7 +546,9 @@ export async function getDepartures(stopId, routeType, options = {}) {
           radiusMetres: options.identityRadiusMetres ?? TRAM_COORD_IDENTITY_RADIUS_METRES,
           // v5.9.4 (Z4): diagnostic fields for post-deploy investigation
           sampleLookups: identityResult.sampleLookups,
-          totalUniqueFeedStopIds: identityResult.totalUniqueFeedStopIds
+          totalUniqueFeedStopIds: identityResult.totalUniqueFeedStopIds,
+          // v5.9.5 (AA3): divergence report (null when no knownMatchedTripIds)
+          divergenceReport: identityResult.divergenceReport
         });
         // Merge into departures with trip-id dedup (identity results may
         // overlap with T1/T3 matches from the same tram).
@@ -583,9 +603,17 @@ export async function getDepartures(stopId, routeType, options = {}) {
       }
     }
 
-    // Record stop-level attempt (always the first tier tried)
+    // Record stop-level attempt (always the first tier tried).
+    // v5.9.5 (AA2): report ONLY T1's exact-match count. v5.9.3/v5.9.4
+    // reported `departures.length` when the first element was
+    // `source === 'gtfs-rt'` — but T2 alt-stop-id also produces items
+    // with that same source, so the stop-level entry silently
+    // conflated T1 and T2 results. T2 has its own `alt-stop-id` cascade
+    // entry; one tier = one count. See DEVELOPMENT-RULES.md §23.15
+    // (v5.9.5 update) and tests/test-tram-cascade-selection.js for the
+    // accounting invariant.
     if (feedEntityCount > 0) {
-      cascadeAttempts.unshift({ tier: 'stop-level', tried: true, found: departures.length > 0 && departures[0]?.source === 'gtfs-rt' ? departures.length : 0 });
+      cascadeAttempts.unshift({ tier: 'stop-level', tried: true, found: t1ExactMatchCount });
     }
 
     departures._feedInfo = {
@@ -1016,8 +1044,9 @@ function lookupTramStop(idStr) {
 export const TRAM_COORD_IDENTITY_RADIUS_METRES = 40;
 
 /**
- * v5.9.2 (X1) + v5.9.3 (Y1) + v5.9.4 (Z1/Z4): processCoordIdentityMatch —
- * architectural bridge for the feed/static stop-id namespace mismatch.
+ * v5.9.2 (X1) + v5.9.3 (Y1) + v5.9.4 (Z1/Z4) + v5.9.5 (AA1/AA3):
+ * processCoordIdentityMatch — architectural bridge for the feed/static
+ * stop-id namespace mismatch.
  *
  * This function answers the question "which tripUpdates in the current feed
  * actually touch the user's physical stop" WITHOUT relying on exact stop-id
@@ -1044,20 +1073,43 @@ export const TRAM_COORD_IDENTITY_RADIUS_METRES = 40;
  * engine's upstream route guess was wrong or when a previously-poisoned
  * KV value contributed an incorrect route preference. A caller-supplied
  * `targetRouteNumber` is now used ONLY as a distance tie-break preference
- * (see matchingPreferRoute below) — never as an exclusion.
+ * — never as an exclusion.
  *
- * v5.9.4 (Z4) — DIAGNOSTIC TELEMETRY: the function also collects the
- * first 20 unique feed stop IDs it encounters across all trips and
- * records, for each, whether the lookup resolved and at what distance.
- * This is purely observable data surfaced via `_liveDataDiag` for
- * admin-panel diagnosis — no behavioural effect.
+ * v5.9.4 (Z4) — DIAGNOSTIC TELEMETRY: the function collects the first 20
+ * unique feed stop IDs it encounters across all trips and records, for
+ * each, whether the lookup resolved and at what distance. Pure observable
+ * data surfaced via `_liveDataDiag`.
+ *
+ * v5.9.5 (AA1) — NEAREST-WINS depTIME VALIDATION: the inner stu loop
+ * validates `stu.departure.time || stu.arrival.time` AND the 120-minute
+ * forward window BEFORE running the nearest-wins comparison. Previously
+ * the loop picked `matchedStu` on distance alone and then bailed on the
+ * whole trip if `matchedStu` had no/past/too-far depTime — silently
+ * losing any other valid stus within the same trip that were within the
+ * radius. `processGtfsRtDepartures` uses per-stu validation (see its
+ * inner loop), so the two tiers are now aligned on identical semantics
+ * and produce consistent results on the same feed. This closes the
+ * divergence class surfaced by v5.9.4 live verification where T2
+ * alt-stop-id matched a feed stop but T4 coord-identity returned zero.
+ *
+ * v5.9.5 (AA3) — CROSS-TIER DIVERGENCE TELEMETRY: when the caller
+ * supplies `knownMatchedTripIds` (a Set of trip IDs already matched by
+ * T1/T2), the function records a `divergenceReport.byTrip[]` entry for
+ * each such trip noting whether T4 also matched it and, if not, the
+ * rejection reason (`not-seen`, `lookup-failed`, `out-of-radius`,
+ * `no-dep-time`, `past-time`, `beyond-window`). This lets
+ * `/cc-deploy-verify` and the admin panel diagnose any residual
+ * divergence in a single deploy cycle. Rejection reasons
+ * `no-dep-time` and `past-time` are legitimate stu-level edge cases;
+ * `lookup-failed` and `out-of-radius` are BLOCKING regressions per
+ * DEVELOPMENT-RULES.md §23.15 (v5.9.5 update).
  *
  * @param {Object} feed - Decoded GTFS-RT FeedMessage
  * @param {number} targetLat - User's configured tram stop latitude
  * @param {number} targetLon - User's configured tram stop longitude
  * @param {number} routeType - 1 for tram (other modes not yet supported)
- * @param {Object} options - { identityRadiusMetres=40, targetRouteNumber=null }
- * @returns {{ departures: Array, feedStopIdsResolved: Array<string>, matchedTripCount: number, sampleLookups: Array, totalUniqueFeedStopIds: number }}
+ * @param {Object} options - { identityRadiusMetres=40, targetRouteNumber=null, knownMatchedTripIds=null }
+ * @returns {{ departures: Array, feedStopIdsResolved: Array<string>, matchedTripCount: number, sampleLookups: Array, totalUniqueFeedStopIds: number, divergenceReport: Object|null }}
  */
 export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType = 1, options = {}) {
   const nowMs = getNowMs();
@@ -1067,7 +1119,9 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
     matchedTripCount: 0,
     // v5.9.4 (Z4): diagnostic fields
     sampleLookups: [],
-    totalUniqueFeedStopIds: 0
+    totalUniqueFeedStopIds: 0,
+    // v5.9.5 (AA3): cross-tier divergence report (null when caller didn't supply knownMatchedTripIds)
+    divergenceReport: null
   };
   if (!feed?.entity || routeType !== 1) return result;
   if (targetLat == null || targetLon == null) return result;
@@ -1084,6 +1138,20 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
   const seenFeedStopIds = new Set();
   const sampleLookupsArr = [];
 
+  // v5.9.5 (AA3): track which known-matched trip IDs T4 observed and
+  // whether it matched them. `divergenceByTripId` maps tripId → rejection
+  // reason array (or ['matched'] on success). Only populated when the
+  // caller supplies knownMatchedTripIds.
+  const knownMatchedTripIds = options.knownMatchedTripIds instanceof Set
+    ? options.knownMatchedTripIds
+    : null;
+  const divergenceByTripId = knownMatchedTripIds ? new Map() : null;
+  if (divergenceByTripId) {
+    for (const tid of knownMatchedTripIds) {
+      divergenceByTripId.set(tid, { reasons: ['not-seen'], nearestStu: null });
+    }
+  }
+
   for (const entity of feed.entity) {
     const tripUpdate = entity.tripUpdate;
     if (!tripUpdate?.stopTimeUpdate?.length) continue;
@@ -1093,13 +1161,26 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
     const tripMatchesTieBreak = tieBreakRouteNumber && tripRoute &&
       normalizeRouteNumber(tripRoute) === normalizeRouteNumber(tieBreakRouteNumber);
 
+    const currentTripId = tripUpdate.trip?.tripId || null;
+    // v5.9.5 (AA3): if this is a known-matched trip, track its rejection
+    // reasons as we iterate. Start with an empty reasons array.
+    const trackDivergence = divergenceByTripId && currentTripId && divergenceByTripId.has(currentTripId);
+    const divergenceReasonsForTrip = trackDivergence ? new Set() : null;
+    let nearestStuForTrip = trackDivergence ? { feedStopId: null, dist: Infinity } : null;
+
     // Scan the trip's stop sequence for a stop whose static coordinates
-    // are within the tight identity radius of the target. Nearest within
-    // radius wins; on distance tie, prefer the route-number tie-break.
+    // are within the tight identity radius of the target AND whose departure
+    // time is valid (present, future, within 120 min). Nearest qualifying
+    // within radius wins; on distance tie, prefer the route-number tie-break.
+    //
+    // v5.9.5 (AA1): depTime validation happens BEFORE nearest-wins selection
+    // so an invalid stu cannot block later valid stus in the same trip.
     let matchedStu = null;
     let matchedFeedStopId = null;
     let matchedDist = Infinity;
     let matchedIsTieBreak = false;
+    let matchedDepMs = null;
+    let matchedMins = null;
     for (const stu of tripUpdate.stopTimeUpdate) {
       const feedStopId = String(stu.stopId || '');
       if (!feedStopId) continue;
@@ -1111,41 +1192,85 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
       if (!seenFeedStopIds.has(feedStopId)) {
         seenFeedStopIds.add(feedStopId);
         if (sampleLookupsArr.length < SAMPLE_LOOKUP_CAP) {
-          const resolvedExact = coords ? !!_tramStopByIdCache[feedStopId] : false;
-          const resolvedViaNumeric = coords ? !resolvedExact : false;
-          const distanceToTargetM = coords?.lat && coords?.lon
+          const sResolvedExact = coords ? !!_tramStopByIdCache[feedStopId] : false;
+          const sResolvedViaNumeric = coords ? !sResolvedExact : false;
+          const sDistanceToTargetM = coords?.lat && coords?.lon
             ? Math.round(haversine(targetLat, targetLon, coords.lat, coords.lon) * 10) / 10
             : null;
           sampleLookupsArr.push({
             feedStopId,
-            resolvedExact,
-            resolvedViaNumeric,
+            resolvedExact: sResolvedExact,
+            resolvedViaNumeric: sResolvedViaNumeric,
             lookupLat: coords?.lat ?? null,
             lookupLon: coords?.lon ?? null,
-            distanceToTargetM
+            distanceToTargetM: sDistanceToTargetM
           });
         }
       }
 
-      if (!coords?.lat || !coords?.lon) continue;
+      if (!coords?.lat || !coords?.lon) {
+        if (trackDivergence) divergenceReasonsForTrip.add('lookup-failed');
+        continue;
+      }
       const dist = haversine(targetLat, targetLon, coords.lat, coords.lon);
-      if (dist > radiusMetres) continue;
+
+      // v5.9.5 (AA3): track nearest stu overall for divergence reporting,
+      // even if outside radius.
+      if (trackDivergence && dist < nearestStuForTrip.dist) {
+        nearestStuForTrip = { feedStopId, dist: Math.round(dist * 10) / 10 };
+      }
+
+      if (dist > radiusMetres) {
+        if (trackDivergence) divergenceReasonsForTrip.add('out-of-radius');
+        continue;
+      }
+
+      // v5.9.5 (AA1): validate depTime and time window BEFORE the nearest-
+      // wins comparison. A stu with missing/past/too-far depTime MUST NOT
+      // block later valid stus in the same trip. This aligns the function
+      // with processGtfsRtDepartures's per-stu validation semantics.
+      const depTime = stu.departure?.time || stu.arrival?.time;
+      if (!depTime) {
+        if (trackDivergence) divergenceReasonsForTrip.add('no-dep-time');
+        continue;
+      }
+      const depMs = (depTime.low || depTime) * 1000;
+      const mins = Math.round((depMs - nowMs) / 60000);
+      if (mins <= 0) {
+        if (trackDivergence) divergenceReasonsForTrip.add('past-time');
+        continue;
+      }
+      if (mins > 120) {
+        if (trackDivergence) divergenceReasonsForTrip.add('beyond-window');
+        continue;
+      }
+
       // Nearer always wins; on exact tie, tie-break by route preference
       if (dist < matchedDist || (dist === matchedDist && tripMatchesTieBreak && !matchedIsTieBreak)) {
         matchedStu = stu;
         matchedFeedStopId = feedStopId;
         matchedDist = dist;
         matchedIsTieBreak = tripMatchesTieBreak;
+        matchedDepMs = depMs;
+        matchedMins = mins;
       }
     }
+
+    // v5.9.5 (AA3): finalise divergence report for this trip if tracked
+    if (trackDivergence) {
+      const reasonsArr = matchedStu ? ['matched'] : Array.from(divergenceReasonsForTrip);
+      divergenceByTripId.set(currentTripId, {
+        reasons: reasonsArr.length > 0 ? reasonsArr : ['not-seen'],
+        nearestStu: nearestStuForTrip.feedStopId
+          ? { feedStopId: nearestStuForTrip.feedStopId, distance: nearestStuForTrip.dist }
+          : null
+      });
+    }
+
     if (!matchedStu) continue;
 
-    const depTime = matchedStu.departure?.time || matchedStu.arrival?.time;
-    if (!depTime) continue;
-    const depMs = (depTime.low || depTime) * 1000;
-    const mins = Math.round((depMs - nowMs) / 60000);
-    if (mins <= 0 || mins > 120) continue; // v5.9.1 past-departure rule
-
+    // v5.9.5 (AA1): depTime / mins already validated inside the inner loop —
+    // use the cached matchedDepMs and matchedMins directly. No re-computation.
     feedStopIdsResolvedSet.add(matchedFeedStopId);
     result.matchedTripCount++;
 
@@ -1154,8 +1279,8 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
     const delay = matchedStu.departure?.delay || matchedStu.arrival?.delay || 0;
 
     result.departures.push({
-      minutes: Math.max(0, mins),
-      departureTimeMs: depMs,
+      minutes: Math.max(0, matchedMins),
+      departureTimeMs: matchedDepMs,
       destination: tripHeadsign || '', // v5.9.1 U8: empty when no headsign — formatter falls back to 'City'
       headsign: tripHeadsign || null,
       lineName: getLineName(routeId),
@@ -1178,6 +1303,26 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
   // v5.9.4 (Z4): expose the diagnostic fields on the result
   result.sampleLookups = sampleLookupsArr;
   result.totalUniqueFeedStopIds = seenFeedStopIds.size;
+
+  // v5.9.5 (AA3): assemble divergence report when caller supplied known
+  // matched trip IDs. The report has shape:
+  //   { knownTripsCount, byTrip: [{ tripId, matched, rejectionReasons, nearestStu }] }
+  if (divergenceByTripId) {
+    const byTrip = [];
+    for (const [tripId, info] of divergenceByTripId.entries()) {
+      const matched = info.reasons.length === 1 && info.reasons[0] === 'matched';
+      byTrip.push({
+        tripId,
+        matched,
+        rejectionReasons: matched ? [] : info.reasons,
+        nearestStu: info.nearestStu
+      });
+    }
+    result.divergenceReport = {
+      knownTripsCount: knownMatchedTripIds.size,
+      byTrip
+    };
+  }
 
   // Cap at 10 (same as other tiers)
   result.departures = result.departures.slice(0, 10);

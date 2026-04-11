@@ -3756,7 +3756,15 @@ export default async function handler(req, res) {
             totalUniqueFeedStopIds: identity.totalUniqueFeedStopIds ?? null,
             matchedCount: identity.matchedTripCount ?? 0,
             radiusMetres: identity.radiusMetres ?? null,
-            sampleLookups: identity.sampleLookups || []
+            sampleLookups: identity.sampleLookups || [],
+            // v5.9.5 (AA3): Cross-tier divergence report. When populated,
+            // byTrip[] contains one entry per trip that T1/T2 matched; if
+            // any entry has matched === false with rejectionReasons
+            // containing 'lookup-failed' or 'out-of-radius', that's a
+            // BLOCKING regression per §23.15 (v5.9.5 update). Reasons
+            // 'no-dep-time' and 'past-time' are legitimate stu-level
+            // edge cases. null when no knownMatchedTripIds were supplied.
+            divergenceReport: identity.divergenceReport ?? null
           };
         })(),
         // v5.9.3 (Y4): Full cascade tier breakdown for diagnostics and the
