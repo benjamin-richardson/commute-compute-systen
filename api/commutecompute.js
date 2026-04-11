@@ -785,9 +785,24 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
         departTime = `${departH12}:${departMelb.minute.toString().padStart(2, '0')}${departAmPm}`;
 
       } else if (liveData.minutes !== undefined) {
-        // Fallback: use minutes from live data (already from now)
+        // Fallback: use minutes from live data (already from now).
+        //
+        // v5.9.7 (CC1): prefer the raw feed's `departureTimeMs` when it is
+        // present on the live-data object. The pre-v5.9.7 reconstruction
+        // `nowMs + (liveData.minutes * 60000)` loses sub-minute precision
+        // because `liveData.minutes` was computed earlier via
+        // `Math.round((depMs - nowMs) / 60000)`, so the round-trip back
+        // through the fallback produces a value up to ~30 s away from the
+        // real feed millisecond. On the common live-data path the raw
+        // timestamp is always populated; the nowMs-plus-minutes path only
+        // runs when the raw timestamp is genuinely absent (non-live
+        // timetable edge case). v5.9.6 swarm Agent C identified this
+        // artefact as a cosmetic non-blocking follow-up — see
+        // DEVELOPMENT-RULES.md §23.6 (v5.9.7 CC1 update).
         minutesToDeparture = liveData.minutes;
-        const departMs = nowMs + (liveData.minutes * 60000);
+        const departMs = liveData.departureTimeMs != null
+          ? liveData.departureTimeMs
+          : (nowMs + (liveData.minutes * 60000));
         // V13.6 FIX: Format departure as local clock time (state-aware)
         const departDate = new Date(departMs);
         const departMelb = getMelbourneDisplayTime(departDate, state);
@@ -1009,48 +1024,69 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
         baseLeg.subtitle = `+${baseLeg.delayMinutes} MIN • ${baseLeg.subtitle}`;
       }
 
-      // V5.4.0: Calculate "Next: x, y, z" from CATCHABLE departures only.
-      // Calculate "Next: x, y, z" from catchable departures, padded to 3.
-      // Primary: departures after user arrives at stop (catchable).
-      // Padding: future departures fill remaining slots up to 3 for service
-      // frequency context — the DEPART time box shows the actual catchable departure.
+      // V5.4.0 + v5.9.7 (CC2): Calculate "Next: x, y, z" from CATCHABLE
+      // departures only. A "catchable" entry is a departure whose time
+      // is at or after the user's arrival-at-stop, allowing a 2-minute
+      // buffer for GTFS-RT timing estimation error and walking-speed
+      // variation. This filter is applied at the array construction
+      // site, not just the subtitle — so downstream consumers that read
+      // `leg.nextDepartures` directly (renderer, firmware, telemetry,
+      // admin diagnostics) see the same catchable-filtered list as the
+      // subtitle renders.
+      //
+      // v5.9.7 (CC2): the pre-v5.9.7 code padded `catchable` with
+      // "from now" entries (filtered only by `depMs > nowMs`, NOT by
+      // arrival-at-stop) when fewer than 3 catchable entries existed.
+      // That exposed uncatchable entries on `leg.nextDepartures` even
+      // though the subtitle constructor downstream re-filtered them out.
+      // The v5.9.6 swarm Agent D surfaced the resulting inconsistency
+      // on a train leg. v5.9.7 CC2 removes the padding: if fewer than
+      // 3 catchable entries exist, fewer are shown — consistent with
+      // the BB2 "nextDepartures truthfulness" invariant. The additive
+      // `allNextDeparturesMs` field below preserves the full forward-
+      // window list for telemetry consumers only; rendered output MUST
+      // read `nextDepartures`, not `allNextDeparturesMs`. See
+      // DEVELOPMENT-RULES.md §23.6 "catchability filter invariant"
+      // (v5.9.7 CC2 update).
       if (baseLeg.nextDepartureTimesMs?.length > 0) {
-        // Allow 2-min buffer before estimated arrival — accounts for GTFS-RT timing
-        // estimation error (~1-2 min) and the possibility of walking slightly faster.
-        // Turnkey: applies to all modes and stops equally.
         const catchabilityBuffer = 2 * 60000;
         const catchable = baseLeg.nextDepartureTimesMs
           .filter(depMs => depMs >= arrivalAtStopMs - catchabilityBuffer)
           .map(depMs => Math.round((depMs - nowMs) / 60000));
-        // Pad with future departures (from now) if fewer than 3 catchable
-        if (catchable.length < 3) {
-          const allFuture = baseLeg.nextDepartureTimesMs
-            .filter(depMs => depMs > nowMs)
-            .map(depMs => Math.round((depMs - nowMs) / 60000));
-          for (const m of allFuture) {
-            if (catchable.length >= 3) break;
-            if (!catchable.includes(m)) catchable.push(m);
-          }
-        }
-        // V5.6.9: Sort unconditionally — previously only sorted inside the padding
-        // branch (catchable < 3), leaving the array unsorted when 3+ catchable
-        // departures existed. The subtitle builder sorts before display, but the
-        // raw API nextDepartures field was returned unsorted.
+        // V5.6.9: Sort unconditionally — the subtitle builder sorts
+        // before display, but the raw API `nextDepartures` field was
+        // returned unsorted in earlier cycles when the catchable list
+        // came through un-padded.
         baseLeg.nextDepartures = catchable.sort((a, b) => a - b);
+        // v5.9.7 (CC2): additive telemetry field — full forward-window
+        // list (catchable + uncatchable) for diagnostic consumers that
+        // need visibility into what the raw feed looked like. Not used
+        // for display.
+        baseLeg.allNextDeparturesMs = [...baseLeg.nextDepartureTimesMs].sort((a, b) => a - b);
       }
 
-      // Guarantee at least 4 departures — the first goes to the DEPART time box,
-      // leaving 3 for the "Next: X, Y, Z min" subtitle. Two-tier approach:
-      // 1. Supplement from the full direction-filtered raw GTFS-RT feed
-      // 2. If still < 4, project headway-based departures from observed intervals
-      // All data derived from actual live GTFS-RT data — no fabrication.
+      // v5.9.7 (CC2): Supplement from the direction/route-filtered raw
+      // GTFS-RT feed when fewer than 4 catchable entries exist. The
+      // supplement entries MUST pass the same arrival-at-stop
+      // catchability filter that the primary array construction uses
+      // (see the `catchabilityBuffer` above). Pre-v5.9.7 this block
+      // mapped `d.departureTimeMs - nowMs` directly without the
+      // catchability filter, so it could push uncatchables into
+      // `nextDepartures`. v5.9.7 CC2 adds the missing filter so the
+      // supplement is consistent with the main construction above.
+      //
+      // v5.9.6 (BB2) remains in force: no headway extrapolation —
+      // all supplement entries come from real feed entries only.
       if (baseLeg.nextDepartures && baseLeg.nextDepartures.length < 4 && baseLeg.isLive) {
-        // Tier 1: Real departures from the full raw feed
+        const catchabilityBuffer = 2 * 60000;
         const feedForMode = leg.type === 'tram' ? transitData.trams :
                             leg.type === 'bus' ? transitData.buses :
                             transitData.trains;
         const padDeps = (feedForMode || [])
           .filter(d => d.isLive && d.departureTimeMs > nowMs &&
+            // v5.9.7 (CC2): apply catchability filter to the supplement
+            // source entries so uncatchables can't leak into the array.
+            d.departureTimeMs >= arrivalAtStopMs - catchabilityBuffer &&
             (leg.isCitybound === undefined || d.isCitybound === leg.isCitybound) &&
             (leg.type !== 'train' || !leg.requiresCityLoop || isLikelyCityLoopTrain(d)) &&
             (leg.type === 'train' || leg.type === 'vline' || !leg.routeNumber || !d.routeNumber ||

@@ -880,3 +880,198 @@ describe('selectTrainLine — v5.9.6 BB3 train cascade stop-level gate', () => {
       'preferredTrainLine is only trusted if the lock still appears in LIVE data');
   });
 });
+
+// ============================================================================
+// v5.9.7 (CC1): Train leg nextDepartureTimesMs lossless reconstruction
+// Pure-function replica of the `else if (liveData.minutes !== undefined)`
+// fallback in api/commutecompute.js (around lines 787-805 after the v5.9.7
+// CC1 edit). When the inline code changes, update this replica in
+// lock-step.
+// ============================================================================
+
+function computeDepartMs({ liveData, nowMs }) {
+  if (liveData?.minutes === undefined) return null;
+  // v5.9.7 CC1: prefer liveData.departureTimeMs when present
+  return liveData.departureTimeMs != null
+    ? liveData.departureTimeMs
+    : (nowMs + (liveData.minutes * 60000));
+}
+
+describe('computeDepartMs — v5.9.7 CC1 (train leg ms lossless reconstruction)', () => {
+  it('uses raw liveData.departureTimeMs verbatim when present', () => {
+    const nowMs = 1775903000000;
+    const rawMs = 1775904060000; // some arbitrary future ms, not a round minute from nowMs
+    const departMs = computeDepartMs({
+      liveData: { minutes: 18, departureTimeMs: rawMs },
+      nowMs
+    });
+    assert.equal(departMs, rawMs, 'Should use raw departureTimeMs verbatim');
+    // The reconstructed value (nowMs + minutes*60000) would be 1775904080000
+    // — assert that the code does NOT produce that.
+    assert.notEqual(departMs, nowMs + (18 * 60000),
+      'Must NOT fall back to reconstruction when raw ms is present');
+  });
+
+  it('falls back to nowMs + minutes*60000 when liveData.departureTimeMs is absent', () => {
+    const nowMs = 1775903000000;
+    const departMs = computeDepartMs({
+      liveData: { minutes: 24 }, // no departureTimeMs
+      nowMs
+    });
+    assert.equal(departMs, nowMs + (24 * 60000),
+      'Must fall back to reconstruction when raw ms is absent');
+  });
+
+  it('returns null when liveData has no minutes field', () => {
+    const departMs = computeDepartMs({
+      liveData: { someOtherField: 'x' },
+      nowMs: 1775903000000
+    });
+    assert.equal(departMs, null,
+      'No-minutes live data is a no-op for this code path');
+  });
+
+  it('preserves sub-minute precision — the common v5.9.6 swarm fingerprint', () => {
+    // The v5.9.6 swarm Agent C observed a train leg whose
+    // `nextDepartureTimesMs[0]` was ~24.4 s away from the raw feed's
+    // `departureTimeMs` — indicating the reconstruction had rounded
+    // the value to the nearest minute via `nowMs + minutes*60000`.
+    // With the v5.9.7 CC1 fix the ms must be byte-equal to the raw
+    // feed value. Use a raw ms that is deliberately NOT aligned to a
+    // whole minute (real GTFS-RT timestamps come from the feed at
+    // seconds-level precision and typically do not land on minute
+    // boundaries).
+    const nowMs = 1775903035564;
+    const rawMs = 1775904023000; // 987,436 ms (~16m 27s) after nowMs — not minute-aligned
+    const minutes = Math.round((rawMs - nowMs) / 60000);
+    const departMs = computeDepartMs({
+      liveData: { minutes, departureTimeMs: rawMs },
+      nowMs
+    });
+    assert.equal(departMs, rawMs,
+      'Sub-minute precision must be preserved — no round-trip through minutes');
+    // The reconstruction would have produced `nowMs + minutes*60000`.
+    // Assert that value is NOT what we returned — they must differ.
+    const reconstructed = nowMs + (minutes * 60000);
+    assert.notEqual(departMs, reconstructed,
+      'The raw ms and the reconstructed ms should differ (proving raw was used)');
+  });
+});
+
+// ============================================================================
+// v5.9.7 (CC2): nextDepartures catchability filter + allNextDeparturesMs
+// Pure-function replica of the nextDepartures / allNextDeparturesMs
+// construction block in api/commutecompute.js (around lines 1032-1105 after
+// the v5.9.7 CC2 edit). When the inline code changes, update this replica in
+// lock-step.
+// ============================================================================
+
+function buildNextDepartures({ nextDepartureTimesMs, arrivalAtStopMs, nowMs }) {
+  const result = { nextDepartures: undefined, allNextDeparturesMs: undefined };
+  if (!nextDepartureTimesMs?.length) return result;
+  const catchabilityBuffer = 2 * 60000;
+  const catchable = nextDepartureTimesMs
+    .filter(depMs => depMs >= arrivalAtStopMs - catchabilityBuffer)
+    .map(depMs => Math.round((depMs - nowMs) / 60000));
+  result.nextDepartures = catchable.sort((a, b) => a - b);
+  // v5.9.7 CC2: additive telemetry field
+  result.allNextDeparturesMs = [...nextDepartureTimesMs].sort((a, b) => a - b);
+  return result;
+}
+
+describe('buildNextDepartures — v5.9.7 CC2 (catchability filter + telemetry)', () => {
+  const nowMs = 1775900000000;
+
+  it('excludes uncatchable departures from nextDepartures', () => {
+    const arrivalAtStopMs = nowMs + (10 * 60000); // user arrives in 10 min
+    const nextDepartureTimesMs = [
+      nowMs + (3 * 60000),  // 3 min — uncatchable (before arrival - 2min buffer)
+      nowMs + (12 * 60000), // 12 min — catchable
+      nowMs + (15 * 60000)  // 15 min — catchable
+    ];
+    const result = buildNextDepartures({ nextDepartureTimesMs, arrivalAtStopMs, nowMs });
+    assert.deepEqual(result.nextDepartures, [12, 15],
+      'The 3-min entry must be excluded (uncatchable)');
+    assert.equal(result.allNextDeparturesMs.length, 3,
+      'allNextDeparturesMs must still contain all three entries (telemetry superset)');
+  });
+
+  it('respects the 2-minute catchability buffer', () => {
+    // Arrival at stop in 10 min, buffer is 2 min, so anything >= 8 min is catchable
+    const arrivalAtStopMs = nowMs + (10 * 60000);
+    const nextDepartureTimesMs = [
+      nowMs + (7 * 60000),  // 7 min — uncatchable (below 8-min threshold)
+      nowMs + (9 * 60000)   // 9 min — catchable (within 2-min buffer)
+    ];
+    const result = buildNextDepartures({ nextDepartureTimesMs, arrivalAtStopMs, nowMs });
+    assert.deepEqual(result.nextDepartures, [9],
+      'The 9-min entry must be kept (inside the 2-min buffer)');
+    assert.ok(!result.nextDepartures.includes(7),
+      'The 7-min entry must be excluded (outside the buffer)');
+  });
+
+  it('returns an empty nextDepartures list when all entries are uncatchable', () => {
+    const arrivalAtStopMs = nowMs + (20 * 60000);
+    const nextDepartureTimesMs = [
+      nowMs + (2 * 60000),  // 2 min — uncatchable
+      nowMs + (5 * 60000)   // 5 min — uncatchable
+    ];
+    const result = buildNextDepartures({ nextDepartureTimesMs, arrivalAtStopMs, nowMs });
+    assert.deepEqual(result.nextDepartures, [],
+      'When no entries are catchable, nextDepartures is empty');
+    assert.equal(result.allNextDeparturesMs.length, 2,
+      'allNextDeparturesMs still reflects the raw feed entries');
+  });
+
+  it('allNextDeparturesMs is a sorted superset of the catchable list', () => {
+    const arrivalAtStopMs = nowMs + (5 * 60000);
+    const nextDepartureTimesMs = [
+      nowMs + (10 * 60000),
+      nowMs + (3 * 60000),
+      nowMs + (8 * 60000)
+    ];
+    const result = buildNextDepartures({ nextDepartureTimesMs, arrivalAtStopMs, nowMs });
+    // allNextDeparturesMs should be sorted ascending
+    for (let i = 1; i < result.allNextDeparturesMs.length; i++) {
+      assert.ok(result.allNextDeparturesMs[i] >= result.allNextDeparturesMs[i - 1],
+        'allNextDeparturesMs must be sorted ascending');
+    }
+    // Every value in the result.nextDepartures (converted back to ms) must
+    // appear in allNextDeparturesMs.
+    for (const m of result.nextDepartures) {
+      const msEquiv = nowMs + (m * 60000);
+      // Allow rounding tolerance — the nextDepartures minutes are rounded
+      // from the ms values, so the equivalent may differ by up to 30 s.
+      const matched = result.allNextDeparturesMs.some(ms => Math.abs(ms - msEquiv) <= 30000);
+      assert.ok(matched, `Catchable minute ${m} must map to an entry in allNextDeparturesMs`);
+    }
+  });
+
+  it('returns undefined nextDepartures when input array is empty', () => {
+    const result = buildNextDepartures({
+      nextDepartureTimesMs: [],
+      arrivalAtStopMs: nowMs + (10 * 60000),
+      nowMs
+    });
+    assert.equal(result.nextDepartures, undefined);
+    assert.equal(result.allNextDeparturesMs, undefined);
+  });
+
+  it('does not reintroduce v5.9.5 headway extrapolation fingerprint', () => {
+    // If the live feed has 2 real entries at 4 and 24 min, the pre-v5.9.6
+    // code extrapolated a projected 44-min entry. v5.9.6 BB2 removed that
+    // path, and v5.9.7 CC2 removes the earlier "pad with allFuture"
+    // path. The result must contain ONLY the 2 real entries; no 44.
+    const arrivalAtStopMs = nowMs + (3 * 60000);
+    const nextDepartureTimesMs = [
+      nowMs + (4 * 60000),
+      nowMs + (24 * 60000)
+    ];
+    const result = buildNextDepartures({ nextDepartureTimesMs, arrivalAtStopMs, nowMs });
+    assert.deepEqual(result.nextDepartures, [4, 24],
+      'Must contain exactly the two real entries, no extrapolation');
+    assert.equal(result.nextDepartures.length, 2,
+      'Must NOT produce a 44-min or 64-min synthetic entry');
+  });
+});
+
