@@ -57,7 +57,16 @@ const KEYS = {
   // key unset, it wipes cc:preferred_tram_route + cc:preferred_tram_stop
   // and sets this key to true. Train preferences are left alone because
   // the train cascade was not affected.
-  V594_MIGRATION_DONE: 'cc:v594_migration_done'
+  V594_MIGRATION_DONE: 'cc:v594_migration_done',
+  // v5.9.6 (BB4): one-off migration flag. The v5.9.0-through-v5.9.5 train
+  // cascade wrote `cc:preferred_train_line` / `cc:preferred_train_station`
+  // without a stop-level confidence gate — a dominant-line count from the
+  // live feed (which could include broad-fallback or route-level entries)
+  // was sufficient to persist the value. Any previously-stored train
+  // preference is therefore suspect. On first v5.9.6+ request, clear the
+  // two train preference keys and set this flag. The v5.9.6 BB3 gate
+  // prevents recurrence. Symmetric with v5.9.4 Z3 but for train keys.
+  V596_MIGRATION_DONE: 'cc:v596_migration_done'
 };
 
 // In-memory fallback for local development (no KV configured)
@@ -615,6 +624,29 @@ export async function setV594MigrationDone() {
   return await set(KEYS.V594_MIGRATION_DONE, true);
 }
 
+// ========================================================================
+// v5.9.6 (BB4): one-off migration flag for train KV stop-level gate
+// ========================================================================
+
+/**
+ * Check whether the v5.9.6 one-off train-preference wipe has run. The
+ * wipe clears any `cc:preferred_train_line` / `cc:preferred_train_station`
+ * value persisted by the v5.9.0-through-v5.9.5 train cascade, which had
+ * no stop-level confidence gate. The v5.9.6 BB3 gate prevents recurrence.
+ * @returns {Promise<boolean>}
+ */
+export async function getV596MigrationDone() {
+  return (await get(KEYS.V596_MIGRATION_DONE)) === true;
+}
+
+/**
+ * Mark the v5.9.6 one-off train-preference wipe as done.
+ * @returns {Promise<boolean>}
+ */
+export async function setV596MigrationDone() {
+  return await set(KEYS.V596_MIGRATION_DONE, true);
+}
+
 /**
  * Set the ordered list of preferred tram route numbers.
  * @param {string[]|null} routes - ordered route numbers, or null to clear
@@ -655,5 +687,7 @@ export default {
   setV591MigrationDone,
   getV594MigrationDone,
   setV594MigrationDone,
+  getV596MigrationDone,
+  setV596MigrationDone,
   KEYS
 };

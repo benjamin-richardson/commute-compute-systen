@@ -209,6 +209,86 @@ const STATE_SUBURB_STOPS = {
 };
 
 /**
+ * v5.9.6 (BB1): Resolve a metro station code (e.g. a 3-letter station
+ * identifier from VIC_METRO_STATIONS) to representative latitude/longitude
+ * coordinates. Used when a user applies a station override via
+ * `cc:station_overrides` — the override must be treated as a first-class
+ * engine input so downstream walk-leg computations use the correct target
+ * coordinates, not the stale home-nearest station coordinates.
+ *
+ * Turnkey across every VIC metro station present in the static dataset.
+ * Zero hardcoded station codes, names, or suburb identifiers — the lookup
+ * iterates the dataset by the caller-supplied code. If the code is absent
+ * from VIC_METRO_STATIONS or lacks coordinates (and cannot be resolved via
+ * its first platform ID), the function returns null and callers fall back
+ * to their existing auto-detect path.
+ *
+ * @param {string} stationCode - Station identifier key in VIC_METRO_STATIONS
+ * @returns {{ lat: number, lon: number }|null}
+ */
+export function lookupMetroStationCoords(stationCode) {
+  if (!stationCode) return null;
+  const entry = VIC_METRO_STATIONS[stationCode];
+  if (!entry) return null;
+  if (entry.lat != null && entry.lon != null) {
+    return { lat: entry.lat, lon: entry.lon };
+  }
+  // Fallback: resolve the first platform identifier to a stop in the coord
+  // dataset. Handles legacy entries that lack direct lat/lon fields.
+  const firstPlatform = entry.platforms?.[0];
+  if (firstPlatform) {
+    const stop = VIC_TRAM_STOPS_WITH_COORDS.find(s => s.id === firstPlatform);
+    if (stop?.lat != null && stop?.lon != null) {
+      return { lat: stop.lat, lon: stop.lon };
+    }
+  }
+  return null;
+}
+
+/**
+ * v5.9.6 (BB1): Find the closest tram stop to a target coordinate. Used
+ * when a station override changes the user's alighting point — the engine
+ * must re-select the tram stop nearest to the new target (train station,
+ * in practice) so the walk leg between tram and train is minimised and
+ * the rendered walk duration is accurate.
+ *
+ * Pure geographic search — iterates VIC_TRAM_STOPS_WITH_COORDS and returns
+ * the entry with the smallest haversine distance within `maxRadiusMetres`.
+ * Route membership is deliberately NOT enforced here because the static
+ * dataset does not store per-stop route associations; the engine's
+ * downstream GTFS-RT cascade re-verifies route membership at runtime via
+ * the live feed. This keeps the helper turnkey across the entire tram
+ * network and avoids fragile name-pattern heuristics.
+ *
+ * @param {number} lat - Target latitude (typically a train station)
+ * @param {number} lon - Target longitude
+ * @param {Object} options - { maxRadiusMetres = 500 }
+ * @returns {{ id, name, lat, lon, distance }|null}
+ */
+export function findNearestTramStopNearCoords(lat, lon, options = {}) {
+  if (lat == null || lon == null) return null;
+  const maxRadiusMetres = options.maxRadiusMetres || 500;
+  let nearest = null;
+  let nearestDist = Infinity;
+  for (const stop of VIC_TRAM_STOPS_WITH_COORDS) {
+    if (stop.lat == null || stop.lon == null) continue;
+    const dist = haversine(lat, lon, stop.lat, stop.lon);
+    if (dist > maxRadiusMetres) continue;
+    if (dist < nearestDist) {
+      nearest = {
+        id: stop.id,
+        name: cleanStopName(stop.name),
+        lat: stop.lat,
+        lon: stop.lon,
+        distance: Math.round(dist)
+      };
+      nearestDist = dist;
+    }
+  }
+  return nearest;
+}
+
+/**
  * Find nearest stops by coordinates from GTFS reference data
  * Searches VIC_METRO_STATIONS (with coords), VIC_TRAM_STOPS_WITH_COORDS,
  * and VIC_BUS_STOPS_WITH_COORDS for the closest stop of each mode.

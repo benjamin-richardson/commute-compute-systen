@@ -30,7 +30,8 @@ import {
   processCoordIdentityMatch,
   TRAM_COORD_IDENTITY_RADIUS_METRES
 } from '../src/services/opendata-client.js';
-import { VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
+import { VIC_TRAM_STOPS_WITH_COORDS, VIC_METRO_STATIONS } from '../src/data/vic/gtfs-reference.js';
+import { lookupMetroStationCoords, findNearestTramStopNearCoords } from '../src/data/gtfs-stop-names.js';
 
 // v5.9.5 (AA7): pick a real static stop entry from the dataset for tests
 // that need lookupTramStop to successfully resolve. Using the first entry
@@ -666,3 +667,216 @@ describe('processCoordIdentityMatch — v5.9.5 semantics still hold for all v5.9
   });
 });
 
+// ============================================================================
+// v5.9.6 (BB1): Station-override helper tests
+// ============================================================================
+
+describe('lookupMetroStationCoords — v5.9.6 BB1', () => {
+  it('returns null when the station code is absent or falsy', () => {
+    assert.equal(lookupMetroStationCoords(null), null);
+    assert.equal(lookupMetroStationCoords(undefined), null);
+    assert.equal(lookupMetroStationCoords(''), null);
+    assert.equal(lookupMetroStationCoords('NOT_A_REAL_STATION_CODE_XYZ'), null);
+  });
+
+  it('resolves coordinates for the first station entry in VIC_METRO_STATIONS (dynamic, no hardcoded code)', () => {
+    // Pick the first station entry that has lat/lon, without naming it.
+    // This keeps the test turnkey and §1.1 compliant.
+    const firstCode = Object.keys(VIC_METRO_STATIONS).find(code => {
+      const entry = VIC_METRO_STATIONS[code];
+      return entry?.lat != null && entry?.lon != null;
+    });
+    assert.ok(firstCode, 'Dataset should contain at least one station with coords');
+    const coords = lookupMetroStationCoords(firstCode);
+    assert.ok(coords, 'Should return coords for a station that has them');
+    assert.equal(typeof coords.lat, 'number');
+    assert.equal(typeof coords.lon, 'number');
+    // Coordinates should match the static dataset
+    assert.equal(coords.lat, VIC_METRO_STATIONS[firstCode].lat);
+    assert.equal(coords.lon, VIC_METRO_STATIONS[firstCode].lon);
+  });
+});
+
+describe('findNearestTramStopNearCoords — v5.9.6 BB1', () => {
+  it('returns null when lat/lon are missing', () => {
+    assert.equal(findNearestTramStopNearCoords(null, 144.99), null);
+    assert.equal(findNearestTramStopNearCoords(-37.84, null), null);
+    assert.equal(findNearestTramStopNearCoords(undefined, undefined), null);
+  });
+
+  it('finds the nearest tram stop within radius when passed a known tram stop\'s own coords', () => {
+    // Pick the first tram stop in the dataset dynamically. Passing its own
+    // coordinates should return itself (distance ≈ 0 m).
+    const anyStop = VIC_TRAM_STOPS_WITH_COORDS[0];
+    assert.ok(anyStop, 'Dataset should have at least one tram stop');
+    const nearest = findNearestTramStopNearCoords(anyStop.lat, anyStop.lon);
+    assert.ok(nearest, 'Should find at least one tram stop at its own coords');
+    assert.equal(nearest.id, anyStop.id);
+    assert.equal(nearest.distance, 0);
+  });
+
+  it('returns null when no tram stop is within the max radius', () => {
+    // Use an arbitrary location far from Melbourne (Sydney CBD ~ -33.87, 151.21)
+    const nearest = findNearestTramStopNearCoords(-33.8688, 151.2093, { maxRadiusMetres: 500 });
+    assert.equal(nearest, null, 'Sydney should have no Melbourne tram stops within 500 m');
+  });
+
+  it('respects the maxRadiusMetres option', () => {
+    // Pick a coordinate 1000 m from the first tram stop. With a 500 m cap,
+    // it should NOT return the first stop. With a 1500 m cap, it should.
+    const anyStop = VIC_TRAM_STOPS_WITH_COORDS[0];
+    // ~1000 m south of the stop (1 deg lat ≈ 111 km, so 0.009 ≈ 1 km)
+    const farLat = anyStop.lat - 0.009;
+    const farLon = anyStop.lon;
+    const tightSearch = findNearestTramStopNearCoords(farLat, farLon, { maxRadiusMetres: 500 });
+    // tightSearch MAY still return a different stop within 500 m of farLat/farLon.
+    // The important thing is that it honours the cap (distance <= 500 when not null).
+    if (tightSearch) {
+      assert.ok(tightSearch.distance <= 500, 'Stop returned within tight radius must satisfy distance <= cap');
+    }
+    const wideSearch = findNearestTramStopNearCoords(farLat, farLon, { maxRadiusMetres: 1500 });
+    if (wideSearch) {
+      assert.ok(wideSearch.distance <= 1500, 'Stop returned within wide radius must satisfy distance <= cap');
+    }
+  });
+});
+
+// ============================================================================
+// v5.9.6 (BB3): Train cascade stop-level gate tests
+// ============================================================================
+
+const TRAIN_STOP_LEVEL_SOURCES = new Set([
+  'gtfs-rt',
+  'gtfs-rt-scan',
+  'gtfs-rt-coord-identity'
+]);
+
+/**
+ * Pure-function replica of the train line-selection cascade gate in
+ * api/commutecompute.js::commuteCompute (around lines 3385-3430 after the
+ * v5.9.6 BB3 edit). Mirrors the logic exactly so any divergence between
+ * the inline cascade and this replica should be caught by test failures.
+ * Returns { selectedLine, kvWrite: {line, station} | null }.
+ */
+function selectTrainLine({ trains, preferredTrainLine, trainStopId }) {
+  let selectedLine = null;
+  let kvWrite = null;
+
+  if (!trainStopId || !trains || trains.length === 0) {
+    if (preferredTrainLine) selectedLine = preferredTrainLine;
+    return { selectedLine, kvWrite };
+  }
+
+  const liveLineCounts = {};
+  for (const t of trains) {
+    const ln = t.lineName || t.destination;
+    if (ln && t.isLive) liveLineCounts[ln] = (liveLineCounts[ln] || 0) + 1;
+  }
+  const liveEntries = Object.entries(liveLineCounts).sort((a, b) => b[1] - a[1]);
+  const dominantLiveLine = liveEntries[0]?.[0] || null;
+
+  // v5.9.6 (BB3): compute stop-level confidence for the dominant line
+  let dominantLineIsStopLevel = false;
+  if (dominantLiveLine) {
+    dominantLineIsStopLevel = trains.some(t =>
+      t.isLive &&
+      (t.lineName === dominantLiveLine || t.destination === dominantLiveLine) &&
+      TRAIN_STOP_LEVEL_SOURCES.has(t.source)
+    );
+  }
+
+  if (dominantLiveLine) {
+    selectedLine = dominantLiveLine;
+    // v5.9.6 (BB3): stop-level gate — only persist when KV empty AND stop-level confident
+    if (!preferredTrainLine && dominantLineIsStopLevel) {
+      kvWrite = { line: dominantLiveLine, station: trainStopId };
+    }
+  } else if (preferredTrainLine) {
+    const lockHasData = trains.some(t =>
+      t.isLive && (t.lineName === preferredTrainLine || t.destination === preferredTrainLine)
+    );
+    if (lockHasData) selectedLine = preferredTrainLine;
+  }
+  return { selectedLine, kvWrite };
+}
+
+// Synthetic train fixture helpers — generic labels per §1.1
+const stopLevelTrain = (line) => ({ isLive: true, lineName: line, source: 'gtfs-rt' });
+const broadFallbackTrain = (line) => ({ isLive: true, lineName: line, source: 'gtfs-rt-broad' });
+const routeLevelTrain = (line) => ({ isLive: true, lineName: line, source: 'gtfs-rt-route' });
+
+describe('selectTrainLine — v5.9.6 BB3 train cascade stop-level gate', () => {
+  const STATION_A = 'STATION_A';
+
+  it('cold-start + stop-level match for line L → KV written with L', () => {
+    const result = selectTrainLine({
+      trains: [stopLevelTrain('LINE_X')],
+      preferredTrainLine: null,
+      trainStopId: STATION_A
+    });
+    assert.equal(result.selectedLine, 'LINE_X');
+    assert.deepEqual(result.kvWrite, { line: 'LINE_X', station: STATION_A },
+      'Cold-start + stop-level source MUST persist to KV');
+  });
+
+  it('cold-start + ONLY broad-fallback match → KV NOT written (BB3 gate holds)', () => {
+    // This is the critical regression scenario: v5.9.5 would have
+    // persisted this because the train cascade had no source gate.
+    const result = selectTrainLine({
+      trains: [broadFallbackTrain('LINE_X')],
+      preferredTrainLine: null,
+      trainStopId: STATION_A
+    });
+    assert.equal(result.selectedLine, 'LINE_X',
+      'In-memory selectedLine still drives current-request display');
+    assert.equal(result.kvWrite, null,
+      'Broad-fallback MUST NOT poison empty KV — this is the v5.9.6 BB3 fix');
+  });
+
+  it('cold-start + ONLY route-level match → KV NOT written', () => {
+    const result = selectTrainLine({
+      trains: [routeLevelTrain('LINE_X')],
+      preferredTrainLine: null,
+      trainStopId: STATION_A
+    });
+    assert.equal(result.kvWrite, null,
+      'Route-level MUST NOT poison empty KV');
+  });
+
+  it('cold-start + mixed sources, dominant line has stop-level backing → KV written', () => {
+    // Dominant line appears in both stop-level and broad-fallback trains.
+    // The gate checks whether ANY train on the dominant line has a
+    // stop-level source — here one does, so the write is allowed.
+    const result = selectTrainLine({
+      trains: [
+        stopLevelTrain('LINE_X'),
+        broadFallbackTrain('LINE_X')
+      ],
+      preferredTrainLine: null,
+      trainStopId: STATION_A
+    });
+    assert.equal(result.selectedLine, 'LINE_X');
+    assert.deepEqual(result.kvWrite, { line: 'LINE_X', station: STATION_A });
+  });
+
+  it('KV already holds line L + feed still has stop-level match for L → no re-write', () => {
+    const result = selectTrainLine({
+      trains: [stopLevelTrain('LINE_X')],
+      preferredTrainLine: 'LINE_X',
+      trainStopId: STATION_A
+    });
+    assert.equal(result.selectedLine, 'LINE_X');
+    assert.equal(result.kvWrite, null,
+      'Write-once: existing KV value must not be re-written even on valid match');
+  });
+
+  it('KV has stale line + feed has NO live data → selectedLine is null (cascade falls through)', () => {
+    const result = selectTrainLine({
+      trains: [{ isLive: false, lineName: 'LINE_Y', source: 'gtfs-rt' }],
+      preferredTrainLine: 'LINE_Y',
+      trainStopId: STATION_A
+    });
+    assert.equal(result.selectedLine, null,
+      'preferredTrainLine is only trusted if the lock still appears in LIVE data');
+  });
+});

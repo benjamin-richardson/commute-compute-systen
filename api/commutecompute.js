@@ -17,10 +17,10 @@
 
 import { getDepartures, getDisruptions, getWeather, METRO_LINE_NAMES } from '../src/services/opendata-client.js';
 import CommuteCompute from '../src/engines/commute-compute.js';
-import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops, findNearestStopsMultiple } from '../src/data/gtfs-stop-names.js';
+import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops, findNearestStopsMultiple, lookupMetroStationCoords, findNearestTramStopNearCoords } from '../src/data/gtfs-stop-names.js';
 import { VIC_METRO_STATIONS, VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
 import { haversine } from '../src/utils/haversine.js';
-import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone, getV594MigrationDone, setV594MigrationDone } from '../src/data/kv-preferences.js';
+import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone, getV594MigrationDone, setV594MigrationDone, getV596MigrationDone, setV596MigrationDone } from '../src/data/kv-preferences.js';
 import { renderFullDashboard, renderFullScreenBMP, DISPLAY_DIMENSIONS } from '../src/services/ccdash-renderer.js';
 import { formatLegTitle } from '../src/services/leg-title-formatter.js';
 import { getScenario, getScenarioNames } from '../src/services/journey-scenarios.js';
@@ -724,35 +724,31 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
             if (catchableDep?.lineName) leg.lineName = catchableDep.lineName;
           }
         } else if (liveData.allDepartureTimesMs.length > 0) {
-          // No catchable departure in GTFS-RT feed — all departures are before
-          // user's arrival at this stop. Use the NEXT scheduled departure from the
-          // feed rather than headway projection. Headway projection creates phantom
-          // departures that don't match the transport authority app (especially
-          // late-night when feeds are sparse and default headway is arbitrary).
-          // Mark as timetable estimate since the actual departure isn't in the live feed.
-          const sorted = [...new Set(liveData.allDepartureTimesMs)].sort((a, b) => a - b);
-          // Use the last known departure + observed or default headway as estimate
-          let headwayMs;
-          if (sorted.length >= 2) {
-            const rawHeadway = (sorted[sorted.length - 1] - sorted[0]) / (sorted.length - 1);
-            headwayMs = Math.max(3 * 60000, Math.min(30 * 60000, rawHeadway));
-          } else {
-            headwayMs = getDefaultHeadway(leg.type, melbTime.hour) * 60000;
-          }
-          let projected = sorted[sorted.length - 1];
-          while (projected < arrivalAtStopMs) {
-            projected += headwayMs;
-          }
-          actualDepartureMs = projected;
-          // V5.6.7: GTFS-RT feed IS active — do not demote to timetable estimate.
-          // Headway projection from live data keeps isLive: true.
-          // Filter nextDepartureTimesMs to only catchable times (>= user arrival at stop)
-          // so the subtitle does not show departures the user cannot catch.
-          const combined = [...(nextDepartureTimesMs || []), projected];
-          nextDepartureTimesMs = combined
-            .filter(ms => ms >= arrivalAtStopMs)
-            .sort((a, b) => a - b)
-            .slice(0, 10);
+          // v5.9.6 (BB2): No catchable departure in the GTFS-RT feed — every
+          // known live departure is BEFORE the user's arrival at this stop.
+          // The pre-v5.9.6 branch extrapolated a projected departure using
+          // observed-or-default headway and marked the leg as isLive. That
+          // fabricated a value that did not match the transport authority's
+          // own departure boards and violated §23.6 "isLive: true only from
+          // GTFS-RT matches". v5.9.6 removes the projection entirely: if no
+          // catchable departure exists in the current cache window, we do
+          // NOT manufacture one. The leg carries no actualDepartureMs from
+          // this branch and falls through to the existing timetable-
+          // fallback path (search for isTimetableEstimate below), which
+          // correctly labels the subtitle "Scheduled ~Xmin" instead of the
+          // over-inclusive "Next: N min LIVE" display.
+          //
+          // This implements DEVELOPMENT-RULES.md §23.6 "nextDepartures
+          // truthfulness invariant" (v5.9.6 BB2 update). The parallel
+          // timetable-fallback path downstream will still produce a
+          // displayable leg — just with honest labelling.
+          //
+          // No behaviour change for the common case where at least one
+          // catchable departure exists — that branch returns actualDepartureMs
+          // from the first catchable entry without touching this block.
+          nextDepartureTimesMs = nextDepartureTimesMs
+            ? nextDepartureTimesMs.filter(ms => ms >= arrivalAtStopMs)
+            : [];
         }
       } else if (liveData.departureTimeMs && liveData.departureTimeMs >= arrivalAtStopMs) {
         actualDepartureMs = liveData.departureTimeMs;
@@ -1066,25 +1062,27 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
           if (baseLeg.nextDepartures.length >= 4) break;
           if (!baseLeg.nextDepartures.includes(m)) baseLeg.nextDepartures.push(m);
         }
-        // Tier 2: Headway projection from observed live intervals when still < 3.
-        // Extrapolates the next departure using the observed gap between existing ones.
-        // Derived from real GTFS-RT headway — not fabricated.
-        while (baseLeg.nextDepartures.length < 4 && baseLeg.nextDepartures.length >= 2) {
-          const sorted = [...baseLeg.nextDepartures].sort((a, b) => a - b);
-          const headway = sorted[sorted.length - 1] - sorted[sorted.length - 2];
-          const projected = sorted[sorted.length - 1] + Math.max(headway, 5);
-          if (projected <= 120 && !baseLeg.nextDepartures.includes(projected)) {
-            baseLeg.nextDepartures.push(projected);
-            // Also add to nextDepartureTimesMs so the renderer's subtitle picks it up
-            const projectedMs = nowMs + (projected * 60000);
-            if (baseLeg.nextDepartureTimesMs && !baseLeg.nextDepartureTimesMs.includes(projectedMs)) {
-              baseLeg.nextDepartureTimesMs.push(projectedMs);
-              baseLeg.nextDepartureTimesMs.sort((a, b) => a - b);
-            }
-          } else {
-            break;  // Can't project further
-          }
-        }
+        // v5.9.6 (BB2): headway extrapolation REMOVED.
+        //
+        // Pre-v5.9.6 behaviour: a loop ran "while nextDepartures.length < 4"
+        // that projected a future departure by adding the observed headway
+        // to the last known entry, pushed it into both `nextDepartures` and
+        // `nextDepartureTimesMs`, and allowed the leg's `isLive` flag to
+        // keep propagating the "LIVE" label to the subtitle. Live v5.9.5
+        // verification confirmed this produced subtitles like
+        // "Next: 24, 44, 64 min LIVE" where only 24 min was a real GTFS-RT
+        // match — 44 and 64 were projected (1,188,819 ms deltas from the
+        // last real feed entry, clearly computed not observed).
+        //
+        // This violated DEVELOPMENT-RULES.md §23.6 "`isLive: true` only
+        // from GTFS-RT matches". v5.9.6 BB2 removes the projection entirely
+        // and adds the rule formally to §23.6 as "nextDepartures
+        // truthfulness invariant". If the live feed has fewer than four
+        // catchable departures, the subtitle shows fewer entries — we do
+        // NOT fabricate additional ones. A leg with zero catchable live
+        // entries falls through to the timetable-fallback path elsewhere,
+        // which correctly labels the subtitle "Scheduled ~Xmin" rather
+        // than "LIVE".
         baseLeg.nextDepartures.sort((a, b) => a - b);
       }
 
@@ -2519,15 +2517,35 @@ export default async function handler(req, res) {
       busStopId = busOverride.id;
     }
 
+    // v5.9.6 (BB1): Resolve the train override's representative coordinates
+    // and the closest tram stop to those coordinates. These values cascade
+    // through the leg-patch block below so that walk-leg durations, walk-leg
+    // titles, and the tram alighting stop all honour the override consistently.
+    // Pre-v5.9.6 behaviour patched only the name fields, leaving walk
+    // durations computed against the stale home-nearest train station
+    // coordinates. See DEVELOPMENT-RULES.md §23.15 "Station override cascade
+    // invariant" for the full rule. Turnkey across every VIC metro station
+    // present in VIC_METRO_STATIONS — no hardcoded codes or names.
+    const trainOverrideCoords = trainOverride?.id
+      ? lookupMetroStationCoords(trainOverride.id)
+      : null;
+    const nearestTramStopToOverride = trainOverrideCoords
+      ? findNearestTramStopNearCoords(trainOverrideCoords.lat, trainOverrideCoords.lon, { maxRadiusMetres: 800 })
+      : null;
+
     // Apply station override names to route template legs for correct display
     // Route templates use coordinate-based nearest stations, but user may have
     // explicitly selected a different station via Station Preferences
     if (route?.legs && (trainOverride?.id || tramOverride?.id)) {
       const overrideTrainName = trainOverride?.name || getStopNameById(trainStopId);
       const overrideTramName = tramOverride?.name || getStopNameById(tramStopId);
+      // v5.9.6 (BB1): walking speed constant per DEVELOPMENT-RULES §23.13
+      // allowlist — Victorian DoT default, used only for re-computing walk
+      // legs after an override coordinate cascade. No route-specific tuning.
+      const WALK_SPEED_M_PER_MIN = 80;
 
       // Deep-copy legs to avoid mutating engine's cached route objects
-      route = { ...route, legs: route.legs.map(leg => {
+      const patchedLegs = route.legs.map(leg => {
         const l = { ...leg };
         if (l.origin) l.origin = { ...l.origin };
         if (l.destination) l.destination = { ...l.destination };
@@ -2535,14 +2553,30 @@ export default async function handler(req, res) {
         if (l.type === 'train' && overrideTrainName) {
           if (l.origin) l.origin.name = overrideTrainName;
           l.originStation = overrideTrainName;
+          // v5.9.6 (BB1): honour override coordinates on the train leg's
+          // origin so downstream walk-leg recomputation uses the correct
+          // target. Preserve existing origin shape when coords absent.
+          if (trainOverrideCoords && l.origin) {
+            l.origin.lat = trainOverrideCoords.lat;
+            l.origin.lon = trainOverrideCoords.lon;
+          }
         }
         if (l.type === 'tram') {
           if (overrideTramName && l.origin) l.origin.name = overrideTramName;
           // Tram destination in multi-modal routes: show transfer AREA, not train station name.
-          // "Tram to South Yarra" (area) is correct; "Tram to South Yarra Station" is misleading
-          // because the tram doesn't go to the train station — user alights at a tram stop nearby.
+          // v5.9.6 (BB1): when a train-side override is active, re-select the
+          // tram alighting stop to the closest tram stop to the override's
+          // coordinates. The original "show train station area" label stays
+          // consistent — the tram destination name is the stripped station
+          // name — but the underlying alighting coordinates and stop ID are
+          // updated so the subsequent walk leg is measured accurately.
           if (overrideTrainName && l.destination) {
             l.destination.name = overrideTrainName.replace(/\s+Station$/i, '');
+          }
+          if (nearestTramStopToOverride && l.destination) {
+            l.destination.id = nearestTramStopToOverride.id;
+            l.destination.lat = nearestTramStopToOverride.lat;
+            l.destination.lon = nearestTramStopToOverride.lon;
           }
         }
         if (l.type === 'walk') {
@@ -2552,7 +2586,78 @@ export default async function handler(req, res) {
           }
         }
         return l;
-      })};
+      });
+
+      // v5.9.6 (BB1): second pass — now that leg origins/destinations have
+      // been patched with override coordinates, re-compute walk-leg
+      // durations and titles where the walk borders a train-override'd
+      // transit leg. This fixes:
+      //   - Bug A: walk-leg title stale after override (walks between tram
+      //     and train still showed the old station name)
+      //   - Bug B: walk-leg duration not recalculated from the override
+      //     coordinates (user saw "10 min walk to auto-detected station"
+      //     instead of the real distance to the overridden station)
+      // The recomputation uses the named walking-speed constant per §23.13.
+      if (trainOverrideCoords) {
+        for (let i = 0; i < patchedLegs.length; i++) {
+          const leg = patchedLegs[i];
+          if (leg.type !== 'walk') continue;
+          const nextLeg = patchedLegs[i + 1];
+          const prevLeg = patchedLegs[i - 1];
+
+          // Walk leg immediately preceding a train leg: terminates at the
+          // train station. Recompute from walk-origin to train override.
+          if (nextLeg?.type === 'train') {
+            // Effective walk origin: if the walk follows a tram leg and the
+            // tram's alighting coordinates have been updated to the
+            // nearest-to-override stop, use those coordinates. Otherwise
+            // fall back to the walk leg's stored origin.
+            let originLat = leg.origin?.lat;
+            let originLon = leg.origin?.lon;
+            if (prevLeg?.type === 'tram' && nearestTramStopToOverride) {
+              originLat = nearestTramStopToOverride.lat;
+              originLon = nearestTramStopToOverride.lon;
+            }
+            if (originLat != null && originLon != null) {
+              const metres = haversine(originLat, originLon, trainOverrideCoords.lat, trainOverrideCoords.lon);
+              const mins = Math.max(1, Math.ceil(metres / WALK_SPEED_M_PER_MIN));
+              leg.minutes = mins;
+              leg.durationMinutes = mins;
+              leg.subtitle = `${mins} min walk`;
+            }
+            // Update title to the override's station name unconditionally
+            if (overrideTrainName) {
+              leg.title = `Walk to ${overrideTrainName}`;
+              leg.stationName = overrideTrainName;
+              leg.destinationName = overrideTrainName;
+              if (leg.destination) {
+                leg.destination = {
+                  ...leg.destination,
+                  name: overrideTrainName,
+                  lat: trainOverrideCoords.lat,
+                  lon: trainOverrideCoords.lon
+                };
+              }
+            }
+          }
+
+          // Walk leg immediately following a train leg: originates at the
+          // train station. Recompute from train override to walk destination.
+          if (prevLeg?.type === 'train') {
+            const destLat = leg.destination?.lat;
+            const destLon = leg.destination?.lon;
+            if (destLat != null && destLon != null) {
+              const metres = haversine(trainOverrideCoords.lat, trainOverrideCoords.lon, destLat, destLon);
+              const mins = Math.max(1, Math.ceil(metres / WALK_SPEED_M_PER_MIN));
+              leg.minutes = mins;
+              leg.durationMinutes = mins;
+              leg.subtitle = `${mins} min walk`;
+            }
+          }
+        }
+      }
+
+      route = { ...route, legs: patchedLegs };
     }
 
     // Always rebuild route description using detected stop IDs.
@@ -2631,6 +2736,33 @@ export default async function handler(req, res) {
     } catch (v594MigrationErr) {
       // Non-fatal — if the migration write fails, subsequent requests will
       // retry. Do not block the API request on a migration failure.
+    }
+
+    // v5.9.6 (BB4): One-off train-preference wipe migration. Symmetric
+    // with v5.9.4 Z3 but for train keys. The v5.9.0-through-v5.9.5 train
+    // cascade wrote `cc:preferred_train_line` / `cc:preferred_train_station`
+    // whenever a dominant-line count existed in the live feed, with no
+    // stop-level source gate. Any previously-stored train preference is
+    // therefore suspect — it may have been persisted from a broad-fallback
+    // (`gtfs-rt-broad`) or route-level dominant-line count that does not
+    // reflect a true stop-level match. Live v5.9.5 station-override verification
+    // confirmed the stored `preferredTrainLine` diverged from the displayed
+    // line, indicating KV drift. On first v5.9.6+ request, wipe the two
+    // train keys and set the v596 migration flag. The v5.9.6 BB3 stop-level
+    // gate in the train cascade prevents recurrence. Only train keys are
+    // wiped; tram keys are already guarded by v5.9.4 Z2 and station
+    // overrides are preserved.
+    try {
+      const v596MigrationDone = await getV596MigrationDone().catch(() => false);
+      if (!v596MigrationDone) {
+        await Promise.all([
+          setPreferredTrainLine(null),
+          setPreferredTrainStation(null)
+        ]);
+        await setV596MigrationDone();
+      }
+    } catch (v596MigrationErr) {
+      // Non-fatal — subsequent requests retry. Do not block the API request.
     }
 
     // Load preferred tram route for consistent display (pinned by user)
@@ -2911,6 +3043,23 @@ export default async function handler(req, res) {
     //       one matching departure on that line at the current station)
     //   P3: trainLeg.lineName as it was set by the route engine
     //   P4: null (buildLegTitle falls back to generic "Train")
+    //
+    // v5.9.6 (BB3): TRAIN CASCADE STOP-LEVEL GATE. Mirror the v5.9.4 Z2
+    // tram gate for train KV writes. A dominant-line winner is only
+    // persisted to KV when at least one of its departures has a source
+    // in the stop-level set. Broad-fallback (`gtfs-rt-broad`) and route-
+    // level (`gtfs-rt-route`) matches MAY drive the current request's
+    // displayed line but MUST NOT touch KV — otherwise a cold-start
+    // cycle where the exact-stop feed has no entries can poison
+    // `cc:preferred_train_line` with a line that isn't actually at the
+    // user's station. This closes Bug E from the v5.9.5 station-override
+    // verification and mirrors the v5.9.4 Z2 tram gate semantics.
+    // See DEVELOPMENT-RULES.md §23.15 "Train cascade stop-level gate".
+    const TRAIN_STOP_LEVEL_SOURCES = new Set([
+      'gtfs-rt',              // exact stop-id match via matchesStopId
+      'gtfs-rt-scan',         // lenient trailing-numeric scan
+      'gtfs-rt-coord-identity' // coord-identity bridge (tram-side, kept for symmetry)
+    ]);
     if (trainStopId && trains && trains.length > 0) {
       const liveLineCounts = {};
       for (const t of trains) {
@@ -2920,13 +3069,29 @@ export default async function handler(req, res) {
       const liveEntries = Object.entries(liveLineCounts).sort((a, b) => b[1] - a[1]);
       const dominantLiveLine = liveEntries[0]?.[0] || null;
 
+      // v5.9.6 (BB3): check whether the dominant live line is backed by a
+      // stop-level source before permitting the KV write. Equivalent to
+      // the tram Z2 `bestIsStopLevel` computation.
+      let dominantLineIsStopLevel = false;
+      if (dominantLiveLine) {
+        dominantLineIsStopLevel = trains.some(t =>
+          t.isLive &&
+          (t.lineName === dominantLiveLine || t.destination === dominantLiveLine) &&
+          TRAIN_STOP_LEVEL_SOURCES.has(t.source)
+        );
+      }
+
       let selectedTrainLine = null;
       if (dominantLiveLine) {
         selectedTrainLine = dominantLiveLine;
-        // Persist the fresh lock paired with the current station
-        setPreferredTrainLine(dominantLiveLine).catch(() => {});
-        setPreferredTrainStation(trainStopId).catch(() => {});
-        preferredTrainLine = dominantLiveLine;
+        // v5.9.6 (BB3): only persist when backed by a stop-level source
+        // AND the KV was empty entering this request. Symmetric with
+        // v5.9.4 Z2 tram write-once gate.
+        if (!preferredTrainLine && dominantLineIsStopLevel) {
+          setPreferredTrainLine(dominantLiveLine).catch(() => {});
+          setPreferredTrainStation(trainStopId).catch(() => {});
+          preferredTrainLine = dominantLiveLine;
+        }
       } else if (preferredTrainLine) {
         // Only trust the stored lock if it still appears in live data
         const lockHasData = trains.some(t => t.isLive && (t.lineName === preferredTrainLine || t.destination === preferredTrainLine));
