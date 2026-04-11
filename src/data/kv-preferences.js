@@ -47,7 +47,17 @@ const KEYS = {
   // entry (to clear stale values that survived v5.9.0's live-gated
   // invalidation) and then sets this key to true. Subsequent requests skip
   // the wipe. See plan file for the full rationale.
-  V591_MIGRATION_DONE: 'cc:v591_migration_done'
+  V591_MIGRATION_DONE: 'cc:v591_migration_done',
+  // v5.9.4 (Z3): one-off migration flag. v5.9.3's naive write-once guard
+  // allowed non-stop-level cascade wins to persist to an empty KV on cold
+  // start, poisoning the stored tram route preference with a coord-tier
+  // or route-level heuristic result. The v5.9.4 corrective adds a stop-
+  // level gate to the write guard, but any value already stored by v5.9.3
+  // is suspect and must be cleared once. When a v5.9.4+ request finds this
+  // key unset, it wipes cc:preferred_tram_route + cc:preferred_tram_stop
+  // and sets this key to true. Train preferences are left alone because
+  // the train cascade was not affected.
+  V594_MIGRATION_DONE: 'cc:v594_migration_done'
 };
 
 // In-memory fallback for local development (no KV configured)
@@ -585,6 +595,26 @@ export async function setV591MigrationDone() {
   return await set(KEYS.V591_MIGRATION_DONE, true);
 }
 
+// ========================================================================
+// v5.9.4 (Z3): one-off migration flag for tram KV poisoning wipe
+// ========================================================================
+
+/**
+ * Check whether the v5.9.4 one-off tram-preference wipe has run.
+ * @returns {Promise<boolean>}
+ */
+export async function getV594MigrationDone() {
+  return (await get(KEYS.V594_MIGRATION_DONE)) === true;
+}
+
+/**
+ * Mark the v5.9.4 one-off tram-preference wipe as done.
+ * @returns {Promise<boolean>}
+ */
+export async function setV594MigrationDone() {
+  return await set(KEYS.V594_MIGRATION_DONE, true);
+}
+
 /**
  * Set the ordered list of preferred tram route numbers.
  * @param {string[]|null} routes - ordered route numbers, or null to clear
@@ -623,5 +653,7 @@ export default {
   setPreferredTrainStation,
   getV591MigrationDone,
   setV591MigrationDone,
+  getV594MigrationDone,
+  setV594MigrationDone,
   KEYS
 };

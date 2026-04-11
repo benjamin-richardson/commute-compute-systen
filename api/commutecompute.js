@@ -20,7 +20,7 @@ import CommuteCompute from '../src/engines/commute-compute.js';
 import { GTFS_STOP_NAMES, getStopNameById, getStopCoordsById, cleanStopName, MELBOURNE_STOP_IDS, detectStopIdsFromAddress, findNearestStops, findNearestStopsMultiple } from '../src/data/gtfs-stop-names.js';
 import { VIC_METRO_STATIONS, VIC_TRAM_STOPS_WITH_COORDS } from '../src/data/vic/gtfs-reference.js';
 import { haversine } from '../src/utils/haversine.js';
-import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone } from '../src/data/kv-preferences.js';
+import { getTransitApiKey, getPreferences, getUserState, setDeviceStatus, getClient, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, getPreferredTramStop, setPreferredTramStop, getPreferredTrainLine, setPreferredTrainLine, getPreferredTrainStation, setPreferredTrainStation, getV591MigrationDone, setV591MigrationDone, getV594MigrationDone, setV594MigrationDone } from '../src/data/kv-preferences.js';
 import { renderFullDashboard, renderFullScreenBMP, DISPLAY_DIMENSIONS } from '../src/services/ccdash-renderer.js';
 import { formatLegTitle } from '../src/services/leg-title-formatter.js';
 import { getScenario, getScenarioNames } from '../src/services/journey-scenarios.js';
@@ -2607,6 +2607,32 @@ export default async function handler(req, res) {
       // retry. Do not block the API request on a migration failure.
     }
 
+    // v5.9.4 (Z3): One-off tram-preference wipe migration.
+    // v5.9.3 shipped a naive KV write-once guard that only checked whether
+    // the stored preference was empty. On a cold-start request where the
+    // feed had no stop-level match for the user's tram stop (e.g. the first
+    // request immediately after a deploy), the cascade fell through to the
+    // route-level heuristic tier, the frequency-detection branch picked a
+    // non-stop-level winner, and the guard persisted that value to an
+    // empty KV. Any value already stored by a v5.9.3 deploy is therefore
+    // suspect and must be cleared once. The v5.9.4 corrective guard
+    // (Z2) prevents recurrence by also gating on stop-level confidence.
+    // Only the tram keys are wiped — train preferences were not affected
+    // and user-controlled station overrides are preserved.
+    try {
+      const v594MigrationDone = await getV594MigrationDone().catch(() => false);
+      if (!v594MigrationDone) {
+        await Promise.all([
+          setPreferredTramRoute(null),
+          setPreferredTramStop(null)
+        ]);
+        await setV594MigrationDone();
+      }
+    } catch (v594MigrationErr) {
+      // Non-fatal — if the migration write fails, subsequent requests will
+      // retry. Do not block the API request on a migration failure.
+    }
+
     // Load preferred tram route for consistent display (pinned by user)
     let preferredTramRoute = null;
     try { preferredTramRoute = await getPreferredTramRoute(); } catch (e) {}
@@ -3070,7 +3096,18 @@ export default async function handler(req, res) {
           // The in-memory preferredTramRoute variable is still updated so
           // the current-request logic can use it; only the KV persist is
           // gated.
-          if (!preferredTramRoute) {
+          //
+          // v5.9.4 (Z2): KV write gated on BOTH "KV empty" AND "stop-level
+          // confident" (bestIsStopLevel === true). A cold-start request
+          // where the feed has no stop-level match at all (e.g. the first
+          // request immediately after a deploy, before the feed cache warms)
+          // can see the cascade fall all the way through to route-level
+          // heuristic, select a route via P3 frequency-detect, and — in
+          // v5.9.3 — poison the empty KV with that coord-tier result. Only
+          // stop-level-confident results may be persisted. Coord-tier and
+          // route-level wins may drive the current request's selectedRoute
+          // but must not touch KV. See DEVELOPMENT-RULES.md §23.15.
+          if (!preferredTramRoute && bestIsStopLevel) {
             setPreferredTramRoute(bestRoute).catch(() => {});
             setPreferredTramStop(tramStopId).catch(() => {});
           }
@@ -3106,7 +3143,18 @@ export default async function handler(req, res) {
       if (selectedRoute) {
         tramApiOptions.routeNumber = selectedRoute;
         if (tramLeg) tramLeg.routeNumber = selectedRoute;
-        if (!preferredTramRoute) {
+        // v5.9.4 (Z2): mirror the frequency-detect write-once guard.
+        // Only persist to KV when the selectedRoute is backed by at least
+        // one stop-level-confident tram entry. Derived inline from the
+        // live trams array since bestIsStopLevel is out of scope here.
+        // Coord-tier / route-level wins drive the current request only.
+        // See DEVELOPMENT-RULES.md §23.15 (v5.9.4 update).
+        const selectedIsStopLevel = trams.some(t =>
+          t.isLive &&
+          t.routeNumber?.toString() === selectedRoute.toString() &&
+          STOP_LEVEL_SOURCES.has(t.source)
+        );
+        if (!preferredTramRoute && selectedIsStopLevel) {
           setPreferredTramRoute(selectedRoute).catch(() => {});
           setPreferredTramStop(tramStopId).catch(() => {});
           preferredTramRoute = selectedRoute;
@@ -3690,6 +3738,26 @@ export default async function handler(req, res) {
           const cascade = trams?._feedInfo?.cascadeAttempts || [];
           const identity = cascade.find(a => a.tier === 'coord-identity');
           return identity?.radiusMetres ?? null;
+        })(),
+        // v5.9.4 (Z4): Coord-identity diagnostic telemetry. Exposes the
+        // sample-lookup table the tier collected for the first N unique
+        // feed stop IDs, the total number of unique feed stop IDs seen,
+        // and the matched trip count. Use this to diagnose why the tier
+        // returned empty in a given cycle — e.g. "the feed uses a stop ID
+        // namespace that lookupTramStop doesn't resolve" (all sampleLookups
+        // have distanceToTargetM=null) vs "the lookups succeed but none
+        // are within the radius" (distances populated but all > radius).
+        // Pure observable data — no hardcoded identifiers.
+        tramCoordIdentityDebug: (() => {
+          const cascade = trams?._feedInfo?.cascadeAttempts || [];
+          const identity = cascade.find(a => a.tier === 'coord-identity');
+          if (!identity) return null;
+          return {
+            totalUniqueFeedStopIds: identity.totalUniqueFeedStopIds ?? null,
+            matchedCount: identity.matchedTripCount ?? 0,
+            radiusMetres: identity.radiusMetres ?? null,
+            sampleLookups: identity.sampleLookups || []
+          };
         })(),
         // v5.9.3 (Y4): Full cascade tier breakdown for diagnostics and the
         // admin panel Resolved Inputs display. Pure observable data read

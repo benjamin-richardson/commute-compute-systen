@@ -525,7 +525,10 @@ export async function getDepartures(stopId, routeType, options = {}) {
           found: identityResult.departures.length,
           feedStopIdsResolved: identityResult.feedStopIdsResolved,
           matchedTripCount: identityResult.matchedTripCount,
-          radiusMetres: options.identityRadiusMetres ?? TRAM_COORD_IDENTITY_RADIUS_METRES
+          radiusMetres: options.identityRadiusMetres ?? TRAM_COORD_IDENTITY_RADIUS_METRES,
+          // v5.9.4 (Z4): diagnostic fields for post-deploy investigation
+          sampleLookups: identityResult.sampleLookups,
+          totalUniqueFeedStopIds: identityResult.totalUniqueFeedStopIds
         });
         // Merge into departures with trip-id dedup (identity results may
         // overlap with T1/T3 matches from the same tram).
@@ -1013,8 +1016,8 @@ function lookupTramStop(idStr) {
 export const TRAM_COORD_IDENTITY_RADIUS_METRES = 40;
 
 /**
- * v5.9.2 (X1) + v5.9.3 (Y1): processCoordIdentityMatch — architectural
- * bridge for the feed/static stop-id namespace mismatch.
+ * v5.9.2 (X1) + v5.9.3 (Y1) + v5.9.4 (Z1/Z4): processCoordIdentityMatch —
+ * architectural bridge for the feed/static stop-id namespace mismatch.
  *
  * This function answers the question "which tripUpdates in the current feed
  * actually touch the user's physical stop" WITHOUT relying on exact stop-id
@@ -1032,52 +1035,107 @@ export const TRAM_COORD_IDENTITY_RADIUS_METRES = 40;
  * identity-resolution mechanism. The 300 m search remains as a last-resort
  * tier for genuinely unknown stops outside the static dataset.
  *
+ * v5.9.4 (Z1) — NO ROUTE PRE-FILTER: the function MUST scan every feed
+ * trip entity regardless of any pre-guessed route number. The purpose of
+ * the identity tier is to DISCOVER which route is physically at the user's
+ * stop from the live feed — pre-filtering by a caller-supplied route
+ * defeats the entire tier. v5.9.3 had an `if (targetRouteNumber) continue`
+ * pre-filter that caused the tier to return zero matches whenever the
+ * engine's upstream route guess was wrong or when a previously-poisoned
+ * KV value contributed an incorrect route preference. A caller-supplied
+ * `targetRouteNumber` is now used ONLY as a distance tie-break preference
+ * (see matchingPreferRoute below) — never as an exclusion.
+ *
+ * v5.9.4 (Z4) — DIAGNOSTIC TELEMETRY: the function also collects the
+ * first 20 unique feed stop IDs it encounters across all trips and
+ * records, for each, whether the lookup resolved and at what distance.
+ * This is purely observable data surfaced via `_liveDataDiag` for
+ * admin-panel diagnosis — no behavioural effect.
+ *
  * @param {Object} feed - Decoded GTFS-RT FeedMessage
  * @param {number} targetLat - User's configured tram stop latitude
  * @param {number} targetLon - User's configured tram stop longitude
  * @param {number} routeType - 1 for tram (other modes not yet supported)
  * @param {Object} options - { identityRadiusMetres=40, targetRouteNumber=null }
- * @returns {{ departures: Array, feedStopIdsResolved: Array<string>, matchedTripCount: number }}
+ * @returns {{ departures: Array, feedStopIdsResolved: Array<string>, matchedTripCount: number, sampleLookups: Array, totalUniqueFeedStopIds: number }}
  */
 export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType = 1, options = {}) {
   const nowMs = getNowMs();
   const result = {
     departures: [],
     feedStopIdsResolved: [],
-    matchedTripCount: 0
+    matchedTripCount: 0,
+    // v5.9.4 (Z4): diagnostic fields
+    sampleLookups: [],
+    totalUniqueFeedStopIds: 0
   };
   if (!feed?.entity || routeType !== 1) return result;
   if (targetLat == null || targetLon == null) return result;
 
   const radiusMetres = options.identityRadiusMetres ?? TRAM_COORD_IDENTITY_RADIUS_METRES;
-  const targetRouteNumber = options.targetRouteNumber || null;
+  // v5.9.4 (Z1): targetRouteNumber is a TIE-BREAK preference only, NEVER
+  // a filter. See function JSDoc for rationale.
+  const tieBreakRouteNumber = options.targetRouteNumber || null;
   const feedStopIdsResolvedSet = new Set();
+
+  // v5.9.4 (Z4): diagnostic sample-lookups accumulator. Deduplicated by
+  // feedStopId so a stop appearing on many trips only contributes once.
+  const SAMPLE_LOOKUP_CAP = 20;
+  const seenFeedStopIds = new Set();
+  const sampleLookupsArr = [];
 
   for (const entity of feed.entity) {
     const tripUpdate = entity.tripUpdate;
     if (!tripUpdate?.stopTimeUpdate?.length) continue;
 
-    // Optional route filter — applied BEFORE the expensive coord scan
-    if (targetRouteNumber) {
-      const tripRoute = getRouteNumber(tripUpdate.trip?.routeId);
-      if (tripRoute && normalizeRouteNumber(tripRoute) !== normalizeRouteNumber(targetRouteNumber)) continue;
-    }
+    // v5.9.4 (Z1): NO route pre-filter. Every trip entity is scanned.
+    const tripRoute = getRouteNumber(tripUpdate.trip?.routeId) || null;
+    const tripMatchesTieBreak = tieBreakRouteNumber && tripRoute &&
+      normalizeRouteNumber(tripRoute) === normalizeRouteNumber(tieBreakRouteNumber);
 
     // Scan the trip's stop sequence for a stop whose static coordinates
-    // are within the tight identity radius of the target. First match wins.
+    // are within the tight identity radius of the target. Nearest within
+    // radius wins; on distance tie, prefer the route-number tie-break.
     let matchedStu = null;
     let matchedFeedStopId = null;
     let matchedDist = Infinity;
+    let matchedIsTieBreak = false;
     for (const stu of tripUpdate.stopTimeUpdate) {
       const feedStopId = String(stu.stopId || '');
       if (!feedStopId) continue;
       const coords = lookupTramStop(feedStopId);
+
+      // v5.9.4 (Z4): record sample lookup diagnostics for the first
+      // SAMPLE_LOOKUP_CAP unique feed stop IDs, whether or not they
+      // produced a match. The lookup result is captured verbatim.
+      if (!seenFeedStopIds.has(feedStopId)) {
+        seenFeedStopIds.add(feedStopId);
+        if (sampleLookupsArr.length < SAMPLE_LOOKUP_CAP) {
+          const resolvedExact = coords ? !!_tramStopByIdCache[feedStopId] : false;
+          const resolvedViaNumeric = coords ? !resolvedExact : false;
+          const distanceToTargetM = coords?.lat && coords?.lon
+            ? Math.round(haversine(targetLat, targetLon, coords.lat, coords.lon) * 10) / 10
+            : null;
+          sampleLookupsArr.push({
+            feedStopId,
+            resolvedExact,
+            resolvedViaNumeric,
+            lookupLat: coords?.lat ?? null,
+            lookupLon: coords?.lon ?? null,
+            distanceToTargetM
+          });
+        }
+      }
+
       if (!coords?.lat || !coords?.lon) continue;
       const dist = haversine(targetLat, targetLon, coords.lat, coords.lon);
-      if (dist <= radiusMetres && dist < matchedDist) {
+      if (dist > radiusMetres) continue;
+      // Nearer always wins; on exact tie, tie-break by route preference
+      if (dist < matchedDist || (dist === matchedDist && tripMatchesTieBreak && !matchedIsTieBreak)) {
         matchedStu = stu;
         matchedFeedStopId = feedStopId;
         matchedDist = dist;
+        matchedIsTieBreak = tripMatchesTieBreak;
       }
     }
     if (!matchedStu) continue;
@@ -1117,6 +1175,9 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
   // Sort by soonest departure
   result.departures.sort((a, b) => a.minutes - b.minutes);
   result.feedStopIdsResolved = Array.from(feedStopIdsResolvedSet);
+  // v5.9.4 (Z4): expose the diagnostic fields on the result
+  result.sampleLookups = sampleLookupsArr;
+  result.totalUniqueFeedStopIds = seenFeedStopIds.size;
 
   // Cap at 10 (same as other tiers)
   result.departures = result.departures.slice(0, 10);

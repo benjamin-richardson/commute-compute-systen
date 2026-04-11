@@ -1,0 +1,470 @@
+// Copyright (c) 2026 Angus Bergman
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Tram Cascade Selection — Regression Tests (v5.9.4 Z5)
+ *
+ * First dedicated test coverage for:
+ *   (1) processCoordIdentityMatch behaviour after the v5.9.4 Z1 change
+ *       (no pre-cascade route filter — the identity tier MUST scan every
+ *       feed trip entity regardless of a caller-supplied route number)
+ *   (2) processCoordIdentityMatch telemetry added in v5.9.4 Z4
+ *       (sampleLookups + totalUniqueFeedStopIds)
+ *   (3) The tram route selection gate in api/commutecompute.js that
+ *       decides whether to persist a frequency-detected route to KV.
+ *       Replicated here as a pure function for direct testability — when
+ *       the inline cascade in api/commutecompute.js::commuteCompute is
+ *       updated, this pure replica MUST be updated in lock-step.
+ *
+ * Background: v5.9.3 shipped a naive KV write-once guard that allowed a
+ * route-level heuristic winner to be persisted to an empty KV on cold-
+ * start, permanently corrupting the stored preference. v5.9.4 Z2 adds a
+ * `bestIsStopLevel === true` gate to the write condition. These tests
+ * exercise six scenarios covering the gate semantics so any future
+ * regression is caught before deploy.
+ */
+
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  processCoordIdentityMatch,
+  TRAM_COORD_IDENTITY_RADIUS_METRES
+} from '../src/services/opendata-client.js';
+
+// ============================================================================
+// Synthetic GTFS-RT feed helpers
+// ============================================================================
+
+/**
+ * Build a minimal GTFS-RT feed object with the given trip entities.
+ * Each trip is { routeId, stops: [{ stopId, depTimeSec }] }.
+ */
+function buildFeed(trips) {
+  return {
+    entity: trips.map((t, i) => ({
+      id: `trip_${i}`,
+      tripUpdate: {
+        trip: { tripId: `trip_${i}`, routeId: t.routeId },
+        stopTimeUpdate: t.stops.map(s => ({
+          stopId: s.stopId,
+          departure: { time: { low: s.depTimeSec }, delay: 0 }
+        }))
+      }
+    }))
+  };
+}
+
+// Approximate lat/lon around a chosen arbitrary anchor point. Distances
+// below are computed via the same haversine the module uses internally.
+// Using generic coordinates in central Melbourne for fixture realism, no
+// specific stop IDs or suburb names — the tests treat these as opaque
+// coordinates (per §1.1: no specific station/stop names in test fixtures).
+const ANCHOR_LAT = -37.8400;
+const ANCHOR_LON = 144.9985;
+// One metre ≈ 0.000009 degrees latitude. 30 m north of the anchor:
+const NEAR_LAT = ANCHOR_LAT + (30 * 0.000009);
+const NEAR_LON = ANCHOR_LON;
+// 300 m east of the anchor (well outside the 40 m identity radius):
+const FAR_LAT = ANCHOR_LAT;
+const FAR_LON = ANCHOR_LON + (300 * 0.0000113);
+
+// ============================================================================
+// Pure-function replica of the api/commutecompute.js tram selection gate
+// (v5.9.4 Z2 semantics). Keep in lock-step with the inline cascade at
+// api/commutecompute.js::commuteCompute lines ~3390-3495. When the
+// inline cascade is modified, update this replica and re-run tests.
+// ============================================================================
+
+const STOP_LEVEL_SOURCES = new Set([
+  'gtfs-rt',
+  'gtfs-rt-scan',
+  'gtfs-rt-broad',
+  'gtfs-rt-coord-identity'
+]);
+
+/**
+ * Pure-function replica of the tram route selection cascade.
+ * Returns { selectedRoute, selectionBranch, kvWrite: {route, stop} | null }.
+ * kvWrite === null when the gate blocks the KV persist.
+ */
+function selectTramRoute({
+  trams,
+  preferredTramRoute,
+  tramRouteOverride,
+  detectedTramRoutes,
+  tramRouteNum,
+  tramStopId
+}) {
+  let selectedRoute = null;
+  let selectionBranch = null;
+  let kvWrite = null;
+
+  const hasLiveForRoute = (rn) =>
+    trams.some(t => t.isLive && t.routeNumber?.toString() === rn.toString());
+  const hasStopLevelForRoute = (rn) =>
+    trams.some(t =>
+      t.isLive &&
+      t.routeNumber?.toString() === rn.toString() &&
+      STOP_LEVEL_SOURCES.has(t.source)
+    );
+  const anyStopLevelInFeed = trams.some(t =>
+    t.isLive && STOP_LEVEL_SOURCES.has(t.source)
+  );
+  const preferStopLevel = anyStopLevelInFeed;
+  const passesGate = (rn) =>
+    preferStopLevel ? hasStopLevelForRoute(rn) : hasLiveForRoute(rn);
+
+  // P1: admin override
+  if (tramRouteOverride && passesGate(tramRouteOverride)) {
+    selectedRoute = tramRouteOverride;
+    selectionBranch = preferStopLevel ? 'admin-override-stop-level' : 'admin-override-coord';
+  }
+  // P2: KV preferred
+  if (!selectedRoute && preferredTramRoute && passesGate(preferredTramRoute)) {
+    selectedRoute = preferredTramRoute;
+    selectionBranch = preferStopLevel ? 'kv-preferred-stop-level' : 'kv-preferred-coord';
+  }
+  // P3: frequency detection
+  if (!selectedRoute && detectedTramRoutes.length > 0) {
+    let bestRoute = null;
+    let bestCount = 0;
+    let bestIsStopLevel = false;
+    for (const route of detectedTramRoutes) {
+      const stopLevelCount = trams.filter(t =>
+        t.isLive &&
+        t.routeNumber?.toString() === route.toString() &&
+        STOP_LEVEL_SOURCES.has(t.source)
+      ).length;
+      const totalCount = trams.filter(t =>
+        t.isLive && t.routeNumber?.toString() === route.toString()
+      ).length;
+      if (stopLevelCount > 0 && !bestIsStopLevel) {
+        bestRoute = route;
+        bestCount = stopLevelCount;
+        bestIsStopLevel = true;
+      } else if (stopLevelCount > 0 && stopLevelCount > bestCount) {
+        bestRoute = route;
+        bestCount = stopLevelCount;
+        bestIsStopLevel = true;
+      } else if (!bestIsStopLevel && totalCount > bestCount) {
+        bestRoute = route;
+        bestCount = totalCount;
+      }
+    }
+    if (bestRoute) {
+      selectedRoute = bestRoute;
+      selectionBranch = bestIsStopLevel ? 'frequency-detected-stop-level' : 'frequency-detected-coord';
+      // v5.9.4 (Z2) gate: only persist when KV is empty AND stop-level confident
+      if (!preferredTramRoute && bestIsStopLevel) {
+        kvWrite = { route: bestRoute, stop: tramStopId };
+      }
+    }
+  }
+  // P4: engine-planned
+  if (!selectedRoute && tramRouteNum && passesGate(tramRouteNum)) {
+    selectedRoute = tramRouteNum;
+    selectionBranch = preferStopLevel ? 'engine-planned-stop-level' : 'engine-planned-coord';
+  }
+  // P5: feed-majority
+  if (!selectedRoute) {
+    const routeCounts = {};
+    for (const t of trams) {
+      if (t.routeNumber && t.isLive) {
+        routeCounts[t.routeNumber] = (routeCounts[t.routeNumber] || 0) + 1;
+      }
+    }
+    const topRoute = Object.entries(routeCounts).sort((a, b) => b[1] - a[1])[0];
+    selectedRoute = topRoute ? topRoute[0] : (trams.find(t => t.routeNumber && t.isLive)?.routeNumber || null);
+    if (selectedRoute) selectionBranch = 'feed-majority';
+  }
+  // P6: feed-majority fallback KV write (v5.9.4 Z2 gate applied here too)
+  if (selectedRoute && !kvWrite) {
+    const selectedIsStopLevel = trams.some(t =>
+      t.isLive &&
+      t.routeNumber?.toString() === selectedRoute.toString() &&
+      STOP_LEVEL_SOURCES.has(t.source)
+    );
+    if (!preferredTramRoute && selectedIsStopLevel) {
+      kvWrite = { route: selectedRoute, stop: tramStopId };
+    }
+  }
+
+  return { selectedRoute, selectionBranch, kvWrite };
+}
+
+// Synthetic tram entries. Generic route labels — no specific numbers
+// per §1.1.
+const stopLevelTram = (route) => ({
+  isLive: true,
+  routeNumber: route,
+  source: 'gtfs-rt'
+});
+const coordIdentityTram = (route) => ({
+  isLive: true,
+  routeNumber: route,
+  source: 'gtfs-rt-coord-identity'
+});
+const routeLevelTram = (route) => ({
+  isLive: true,
+  routeNumber: route,
+  source: 'gtfs-rt-route'
+});
+const coordProximityTram = (route) => ({
+  isLive: true,
+  routeNumber: route,
+  source: 'gtfs-rt-coord'
+});
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+describe('processCoordIdentityMatch — v5.9.4 Z1 (no route filter)', () => {
+  it('scans trips on ALL routes even when targetRouteNumber is supplied', () => {
+    // Build a feed with two trips: one on route A with a stop 30 m north
+    // of the anchor, one on route B with a stop 30 m north of the anchor.
+    // Prior to v5.9.4 Z1, supplying targetRouteNumber='A' would filter out
+    // route B entirely. After Z1, both trips are scanned — route B's stop
+    // should still appear in feedStopIdsResolved even when targetRouteNumber
+    // is set. This is the core identity-tier semantic.
+    const feed = buildFeed([
+      { routeId: 'ROUTE_A', stops: [{ stopId: 'fsid_near_a', depTimeSec: Math.floor(Date.now() / 1000) + 300 }] },
+      { routeId: 'ROUTE_B', stops: [{ stopId: 'fsid_near_b', depTimeSec: Math.floor(Date.now() / 1000) + 600 }] }
+    ]);
+    // We can't easily assert that the tier matched stops whose lookupTramStop
+    // returns null (which it will for synthetic IDs not in the static
+    // dataset). What we CAN assert is that the function DOES NOT short-
+    // circuit on targetRouteNumber — i.e. sampleLookups records BOTH trips'
+    // stops, not just route A's.
+    const result = processCoordIdentityMatch(feed, ANCHOR_LAT, ANCHOR_LON, 1, {
+      targetRouteNumber: 'ROUTE_A'
+    });
+    assert.equal(result.totalUniqueFeedStopIds, 2,
+      'Both trips must be scanned regardless of targetRouteNumber');
+    assert.equal(result.sampleLookups.length, 2,
+      'sampleLookups must record both feed stop IDs');
+    const seenIds = result.sampleLookups.map(s => s.feedStopId).sort();
+    assert.deepEqual(seenIds, ['fsid_near_a', 'fsid_near_b'],
+      'Both route A and route B stops must appear in sampleLookups');
+  });
+
+  it('returns empty departures when feed has no entities', () => {
+    const result = processCoordIdentityMatch({ entity: [] }, ANCHOR_LAT, ANCHOR_LON, 1, {});
+    assert.equal(result.departures.length, 0);
+    assert.equal(result.matchedTripCount, 0);
+    assert.equal(result.feedStopIdsResolved.length, 0);
+    assert.equal(result.totalUniqueFeedStopIds, 0);
+  });
+
+  it('returns empty result when routeType is not tram (1)', () => {
+    const feed = buildFeed([
+      { routeId: 'ROUTE_A', stops: [{ stopId: 'x', depTimeSec: 0 }] }
+    ]);
+    const result = processCoordIdentityMatch(feed, ANCHOR_LAT, ANCHOR_LON, 0, {});
+    assert.equal(result.departures.length, 0);
+    assert.equal(result.totalUniqueFeedStopIds, 0);
+  });
+});
+
+describe('processCoordIdentityMatch — v5.9.4 Z4 (diagnostic telemetry)', () => {
+  it('caps sampleLookups at 20 unique feed stop IDs', () => {
+    // Build a feed with 25 distinct stop IDs
+    const stops = Array.from({ length: 25 }, (_, i) => ({
+      stopId: `fsid_${i}`,
+      depTimeSec: Math.floor(Date.now() / 1000) + 300
+    }));
+    const feed = buildFeed([{ routeId: 'ROUTE_A', stops }]);
+    const result = processCoordIdentityMatch(feed, ANCHOR_LAT, ANCHOR_LON, 1, {});
+    assert.equal(result.totalUniqueFeedStopIds, 25,
+      'totalUniqueFeedStopIds should count ALL unique stops');
+    assert.equal(result.sampleLookups.length, 20,
+      'sampleLookups should cap at 20');
+  });
+
+  it('sample lookup records have the expected fields', () => {
+    const feed = buildFeed([
+      { routeId: 'ROUTE_A', stops: [{ stopId: 'fsid_alpha', depTimeSec: 0 }] }
+    ]);
+    const result = processCoordIdentityMatch(feed, ANCHOR_LAT, ANCHOR_LON, 1, {});
+    assert.equal(result.sampleLookups.length, 1);
+    const sample = result.sampleLookups[0];
+    assert.equal(typeof sample.feedStopId, 'string');
+    assert.equal(typeof sample.resolvedExact, 'boolean');
+    assert.equal(typeof sample.resolvedViaNumeric, 'boolean');
+    assert.ok('lookupLat' in sample);
+    assert.ok('lookupLon' in sample);
+    assert.ok('distanceToTargetM' in sample);
+  });
+});
+
+describe('TRAM_COORD_IDENTITY_RADIUS_METRES constant', () => {
+  it('is exported as a named constant with value 40', () => {
+    assert.equal(TRAM_COORD_IDENTITY_RADIUS_METRES, 40,
+      'v5.9.3 widened the radius to 40 m and v5.9.4 preserves it');
+  });
+});
+
+describe('selectTramRoute — v5.9.4 Z2 KV write-once + stop-level gate', () => {
+  const STOP_1 = 'stop_1';
+  const STOP_2 = 'stop_2';
+
+  it('scenario 1: cold-start + stop-level match for route A → KV written with route A', () => {
+    // Cold start means preferredTramRoute is null. Feed has a stop-level
+    // match for route A. The gate should persist route A to KV.
+    const result = selectTramRoute({
+      trams: [stopLevelTram('ROUTE_A')],
+      preferredTramRoute: null,
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_A');
+    assert.equal(result.selectionBranch, 'frequency-detected-stop-level');
+    assert.deepEqual(result.kvWrite, { route: 'ROUTE_A', stop: STOP_1 },
+      'stop-level-confident cold start MUST persist to KV');
+  });
+
+  it('scenario 2: cold-start + ONLY route-level heuristic → KV NOT written', () => {
+    // This is the cold-start poisoning scenario that v5.9.3 exhibited.
+    // v5.9.4 Z2 gate must block the KV write.
+    const result = selectTramRoute({
+      trams: [routeLevelTram('ROUTE_A')],
+      preferredTramRoute: null,
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_A',
+      'In-memory selectedRoute is still set so the current request can render');
+    assert.equal(result.kvWrite, null,
+      'Route-level heuristic MUST NOT persist to empty KV — this is the v5.9.3 poisoning path');
+  });
+
+  it('scenario 2b: cold-start + ONLY coord-proximity → KV NOT written', () => {
+    // Another cold-start non-stop-level path.
+    const result = selectTramRoute({
+      trams: [coordProximityTram('ROUTE_A')],
+      preferredTramRoute: null,
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.kvWrite, null,
+      'Coord-proximity-only MUST NOT persist to empty KV');
+  });
+
+  it('scenario 3: KV has route A + stop-level match for route A → KV unchanged (write-once)', () => {
+    // KV is already populated. Even if the gate would otherwise want to
+    // write, the write-once check blocks it.
+    const result = selectTramRoute({
+      trams: [stopLevelTram('ROUTE_A')],
+      preferredTramRoute: 'ROUTE_A',
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_A');
+    assert.equal(result.selectionBranch, 'kv-preferred-stop-level');
+    assert.equal(result.kvWrite, null,
+      'Write-once must block a duplicate write of the same route');
+  });
+
+  it('scenario 4: KV has route A + stop-level match for route B → in-memory B, KV unchanged', () => {
+    // This is the v5.9.3 current-state scenario: KV was poisoned with
+    // route A, but the feed now has a legitimate stop-level match for B.
+    // P2 (kv-preferred) should REJECT route A because passesGate(A) fails
+    // when preferStopLevel is true and route A has no stop-level match.
+    // Then P3 should pick route B, but the write-once guard blocks KV
+    // overwrite. In-memory selectedRoute is B so the render is correct.
+    const result = selectTramRoute({
+      trams: [stopLevelTram('ROUTE_B')],
+      preferredTramRoute: 'ROUTE_A',
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_B'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_B',
+      'Current request renders the correct route');
+    assert.equal(result.kvWrite, null,
+      'Write-once preserves the stale KV value until admin override or address change');
+  });
+
+  it('scenario 5: KV has route A + NO stop-level matches in feed → selectedRoute A via gate', () => {
+    // When the whole feed has no stop-level matches, preferStopLevel=false,
+    // the passesGate reverts to hasLiveForRoute which accepts any live route.
+    // P2 kv-preferred branch accepts route A from KV.
+    const result = selectTramRoute({
+      trams: [routeLevelTram('ROUTE_A')],
+      preferredTramRoute: 'ROUTE_A',
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_A');
+    assert.equal(result.selectionBranch, 'kv-preferred-coord');
+    assert.equal(result.kvWrite, null, 'No-change writes are blocked');
+  });
+
+  it('scenario 6: admin override always wins when it passes the gate', () => {
+    // Admin override is P1 — highest priority. Even with stop-level
+    // matches for OTHER routes, the override wins as long as it passes
+    // the gate (has live data).
+    const result = selectTramRoute({
+      trams: [stopLevelTram('ROUTE_A'), stopLevelTram('ROUTE_B')],
+      preferredTramRoute: null,
+      tramRouteOverride: 'ROUTE_B',
+      detectedTramRoutes: ['ROUTE_A', 'ROUTE_B'],
+      tramRouteNum: 'ROUTE_A',
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_B',
+      'Admin override wins over detection and engine-planned');
+    assert.equal(result.selectionBranch, 'admin-override-stop-level');
+  });
+
+  it('scenario 7: coord-identity source IS stop-level confident', () => {
+    // v5.9.2 X4 classified gtfs-rt-coord-identity as stop-level. v5.9.4
+    // preserves that. A cold-start with only a coord-identity match
+    // MUST populate KV because coord-identity is deterministic (within
+    // the 40 m identity radius).
+    const result = selectTramRoute({
+      trams: [coordIdentityTram('ROUTE_A')],
+      preferredTramRoute: null,
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.deepEqual(result.kvWrite, { route: 'ROUTE_A', stop: STOP_1 },
+      'coord-identity source is stop-level confident — KV write allowed');
+  });
+
+  it('scenario 8: mixed feed — stop-level route beats route-level route at frequency detection', () => {
+    // detectedTramRoutes contains both A and B. Route A has stop-level,
+    // route B has only route-level (ratio B:A is higher). The stop-level
+    // tier must win outright per the v5.9.2 X4 preference order.
+    const result = selectTramRoute({
+      trams: [
+        stopLevelTram('ROUTE_A'),
+        routeLevelTram('ROUTE_B'),
+        routeLevelTram('ROUTE_B'),
+        routeLevelTram('ROUTE_B')
+      ],
+      preferredTramRoute: null,
+      tramRouteOverride: null,
+      detectedTramRoutes: ['ROUTE_A', 'ROUTE_B'],
+      tramRouteNum: null,
+      tramStopId: STOP_1
+    });
+    assert.equal(result.selectedRoute, 'ROUTE_A',
+      'Stop-level always beats route-level regardless of count');
+    assert.equal(result.selectionBranch, 'frequency-detected-stop-level');
+    assert.deepEqual(result.kvWrite, { route: 'ROUTE_A', stop: STOP_1 });
+  });
+});
