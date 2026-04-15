@@ -3495,50 +3495,42 @@ export default async function handler(req, res) {
           trainLeg.lineName = selectedTrainLine;
         }
       }
-    } else if (trainLeg && !trainLeg.lineName && preferredTrainLine) {
-      trainLeg.lineName = preferredTrainLine;
-    }
-
-    // v5.10.1: Destination reachability validation. The selected train line
-    // must actually serve the WORK-SIDE station (alighting point), not just
-    // the home-side station (boarding point). Lines in FLINDERS_ONLY_LINE_CODES
-    // terminate before the City Loop and cannot reach City Loop stations.
-    // When the work station requires City Loop access and the selected line
-    // can't provide it, re-select from departures that CAN reach the
-    // destination, or fall back to the common terminus all lines share.
-    const CITY_LOOP_STATION_CODES = new Set(['PAR', 'MCE', 'FGS', 'FSG']);
-    const workStationRequiresCityLoop = CITY_LOOP_STATION_CODES.has(workTrainStopId);
-    if (workStationRequiresCityLoop && selectedTrainLine && trainLeg) {
-      // Extract line code from selectedTrainLine (e.g., "Sandringham" → "SHM")
-      const selectedLineCode = Object.entries(METRO_LINE_NAMES)
-        .find(([code, name]) => name === selectedTrainLine)?.[0];
-      if (selectedLineCode && FLINDERS_ONLY_LINE_CODES.has(selectedLineCode)) {
-        // Selected line cannot reach City Loop — find one that can
-        const reachableDeps = trains.filter(t => {
-          if (!t.isLive) return false;
-          const depCode = Object.entries(METRO_LINE_NAMES)
-            .find(([c, n]) => n === t.lineName || n === t.destination)?.[0];
-          return depCode && !FLINDERS_ONLY_LINE_CODES.has(depCode);
-        });
-        if (reachableDeps.length > 0) {
-          // Re-select from departures that can reach City Loop
-          const reachableLineCounts = {};
-          for (const t of reachableDeps) {
-            const ln = t.lineName || t.destination;
-            if (ln) reachableLineCounts[ln] = (reachableLineCounts[ln] || 0) + 1;
+      // v5.10.1: Destination reachability validation. The selected train line
+      // must serve the WORK-SIDE station (alighting point), not just the
+      // boarding station. Lines in FLINDERS_ONLY_LINE_CODES terminate before
+      // the City Loop and cannot reach City Loop stations.
+      const CITY_LOOP_STATION_CODES = new Set(['PAR', 'MCE', 'FGS']);
+      const workRequiresCityLoop = CITY_LOOP_STATION_CODES.has(workTrainStopId);
+      if (workRequiresCityLoop && selectedTrainLine && trainLeg) {
+        const selCode = Object.entries(METRO_LINE_NAMES)
+          .find(([, name]) => name === selectedTrainLine)?.[0];
+        if (selCode && FLINDERS_ONLY_LINE_CODES.has(selCode)) {
+          const reachableDeps = trains.filter(t => {
+            if (!t.isLive) return false;
+            const dc = Object.entries(METRO_LINE_NAMES)
+              .find(([, n]) => n === t.lineName || n === t.destination)?.[0];
+            return dc && !FLINDERS_ONLY_LINE_CODES.has(dc);
+          });
+          if (reachableDeps.length > 0) {
+            const counts = {};
+            for (const t of reachableDeps) {
+              const ln = t.lineName || t.destination;
+              if (ln) counts[ln] = (counts[ln] || 0) + 1;
+            }
+            const best = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+            selectedTrainLine = best[0]?.[0] || selectedTrainLine;
+            trainLeg.lineName = selectedTrainLine;
+          } else {
+            // No departures reach City Loop — use the shared terminus
+            const fallback = getStopNameById('FSS') || VIC_METRO_STATIONS.FSS?.name || 'City';
+            const dest = fallback.replace(/\s+Station$/i, '');
+            if (trainLeg.destination) trainLeg.destination.name = dest;
+            trainLeg.destinationName = dest;
           }
-          const reachableEntries = Object.entries(reachableLineCounts).sort((a, b) => b[1] - a[1]);
-          selectedTrainLine = reachableEntries[0]?.[0] || selectedTrainLine;
-          if (trainLeg) trainLeg.lineName = selectedTrainLine;
-        } else {
-          // No departures can reach City Loop — fall back to the terminus
-          // all metro lines share (derived from GTFS reference, not hardcoded)
-          const fallbackDest = getStopNameById('FSS') || VIC_METRO_STATIONS.FSS?.name || 'City';
-          const shortDest = fallbackDest.replace(/\s+Station$/i, '');
-          if (trainLeg.destination) trainLeg.destination.name = shortDest;
-          trainLeg.destinationName = shortDest;
         }
       }
+    } else if (trainLeg && !trainLeg.lineName && preferredTrainLine) {
+      trainLeg.lineName = preferredTrainLine;
     }
 
     // V5.5.18: Detect City Loop disruption from service alerts.
