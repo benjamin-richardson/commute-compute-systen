@@ -4154,6 +4154,27 @@ export default async function handler(req, res) {
       maxDelayMinutes,
       hasLiveData: hasAnyLiveData
     });
+    // v5.10.2: Compute route-filtered disruptions BEFORE response object so the
+    // disruption boolean flag, confidence score, and services badge all react.
+    const userStopIds = new Set([
+      ...(trainStopId ? (VIC_METRO_STATIONS[trainStopId]?.platforms || []) : []),
+      ...(tramStopId ? [tramStopId] : []),
+      ...(busStopId ? [busStopId] : [])
+    ]);
+    const routeFilteredDisruptions = (disruptions || [])
+      .filter(d => {
+        if (!d.affectedRoutes?.length && !d.affectedStops?.length) return true;
+        if (d.affectedStops?.some(s => userStopIds.has(s))) return true;
+        return false;
+      })
+      .map(d => ({
+        title: sanitiseDisruptionText(d.title || d.headerText || 'Alert'),
+        description: sanitiseDisruptionText((d.description || '').substring(0, 300)),
+        effect: d.effect,
+        mode: d.mode
+      }));
+    const hasActiveDisruptions = routeFilteredDisruptions.length > 0;
+
     const dashboardData = {
       location: displayHome,
       current_time: `${currentTime}${amPm}`,
@@ -4166,8 +4187,9 @@ export default async function handler(req, res) {
       umbrella: lifestyle?.suggestions?.some(s => s.item === 'umbrella' && s.active) || weatherData?.umbrella || false,
       status_type: statusType,
       delay_minutes: delayMinutes,
-      // V13.6: Include disruption text for badge display
-      disruption: statusType === 'disruption' || statusType === 'delay',
+      // v5.10.2: disruption flag reflects BOTH journey-level status AND active
+      // route-filtered disruptions. The header services badge reads this flag.
+      disruption: statusType === 'disruption' || statusType === 'delay' || hasActiveDisruptions,
       disruption_text,
       arrive_by: displayArrival,
       _calculatedArrival: calculatedArrival,  // V13.6: Stable arrival time from journey calculation
@@ -4544,27 +4566,8 @@ export default async function handler(req, res) {
           umbrella: weatherData.umbrella
         } : null,
 
-        // v5.9.0: Route-filtered disruptions relevant to user's journey
-        disruptions: (() => {
-          if (!disruptions?.length) return [];
-          const userStopIds = new Set([
-            ...(trainStopId ? (VIC_METRO_STATIONS[trainStopId]?.platforms || []) : []),
-            ...(tramStopId ? [tramStopId] : []),
-            ...(busStopId ? [busStopId] : [])
-          ]);
-          return disruptions
-            .filter(d => {
-              if (!d.affectedRoutes?.length && !d.affectedStops?.length) return true;
-              if (d.affectedStops?.some(s => userStopIds.has(s))) return true;
-              return false;
-            })
-            .map(d => ({
-              title: d.title || d.headerText || 'Alert',
-              description: (d.description || '').substring(0, 300),
-              effect: d.effect,
-              mode: d.mode
-            }));
-        })(),
+        // v5.10.2: Use pre-computed route-filtered disruptions with sanitised labels
+        disruptions: routeFilteredDisruptions,
         disruption_count: disruptions?.length || 0,
 
         // v5.9.0: Route-filtered transit data consistent with journey legs.
