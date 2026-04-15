@@ -90,10 +90,12 @@ export function formatLegTitle(leg) {
     case 'tram': {
       // v5.9.0 (T5 / B5 + B6): Tram destination names must never contain
       // " Station". Trams stop at tram stops NEAR stations, not inside them.
+      // Arrow indicator distinguishes "alight near" from "terminates at" —
+      // the destination is the user's transfer point, not the tram terminus.
       const rawDest = leg.destination?.name || leg.destinationName || 'City';
       const destName = stripStation(rawDest);
       const num = leg.routeNumber ? `Route ${leg.routeNumber}` : (leg.lineName || 'Tram');
-      return `${num} to ${destName}`;
+      return `${num} \u2192 ${destName}`;
     }
 
     case 'bus': {

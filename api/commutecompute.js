@@ -56,6 +56,26 @@ const FLINDERS_ONLY_LINE_CODES = new Set([
 ]);
 
 /**
+ * v5.10.2: File-scope GTFS disruption label sanitiser. Converts raw GTFS-RT
+ * cause/effect enum values to user-friendly language. Used by both
+ * buildJourneyLegs (inner scope) and response assembly (outer scope).
+ */
+function sanitiseDisruptionLabel(text) {
+  if (!text) return text;
+  return text
+    .replace(/PlannedOccupation/gi, 'Planned Works')
+    .replace(/UnplannedOccupation/gi, 'Service Disruption')
+    .replace(/PartCancellation/gi, 'Partial Cancellation')
+    .replace(/ReducedService/gi, 'Reduced Service')
+    .replace(/SignificantDelays/gi, 'Significant Delays')
+    .replace(/StopNotServiced/gi, 'Stop Not Serviced')
+    .replace(/ServiceInformation/gi, 'Service Update')
+    .replace(/GeneralNotice/gi, 'Notice')
+    .replace(/RouteVariation/gi, 'Route Change')
+    .replace(/TrainReplacement/gi, 'Replacement Bus');
+}
+
+/**
  * v5.8.2 (H8-corrective): file-scope helper. Returns true if two location
  * strings refer to the same place, with tolerance for "Station"/"Stop"/
  * "Platform" suffixes, trailing punctuation, and whitespace variance. Used
@@ -1625,11 +1645,41 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
   // list refers to a time tomorrow — NOT today. Append a +1 marker so
   // the rendered AM/PM time is unambiguous ("7:45am+1" reads as
   // "7:45am tomorrow"). The affix is stripped by the renderer if the
-  // layout cannot fit it; the marker is short enough to fit the time box.
-  if (options.isTomorrowCommute) {
-    for (const l of legs) {
-      if (l.departTime && typeof l.departTime === 'string' && !l.departTime.includes('+1')) {
-        l.departTime = l.departTime + '+1';
+  // v5.10.1: Removed "+1" tomorrow suffix from departure times.
+  // The user glances at the panel for live departure times — "tomorrow"
+  // context is not relevant. Forward-looking info is limited to disruption
+  // alerts (e.g. scheduled works after 6pm affecting the route).
+
+  // v5.9.0: Leg interdependency chain validation.
+  // Each transit leg's boarding location must connect to the previous leg's
+  // alighting location, and its alighting location must connect to the next
+  // leg's boarding location. Walk legs bridge the gaps; transit legs must
+  // have stops that match what the adjacent walk legs reference.
+  for (let i = 1; i < legs.length; i++) {
+    const prev = legs[i - 1];
+    const curr = legs[i];
+    // Validate walk → transit connections: the walk leg's destination
+    // should reference the same stop as the transit leg's boarding point
+    if (prev.type === 'walk' && (curr.type === 'tram' || curr.type === 'train' || curr.type === 'bus')) {
+      const walkDest = prev.stopName || prev.stationName || prev.destinationName || '';
+      const transitOrigin = curr.stopName || curr.origin?.name || '';
+      if (walkDest && transitOrigin && walkDest !== transitOrigin) {
+        // Align walk destination to match the transit leg's actual boarding point
+        prev.stopName = transitOrigin;
+        prev.stationName = transitOrigin;
+        prev.destinationName = transitOrigin;
+        if (prev.title) prev.title = `Walk to ${transitOrigin}`;
+      }
+    }
+    // Validate transit → walk connections: the transit leg's alighting point
+    // should be referenced by the subsequent walk leg's origin
+    if ((prev.type === 'tram' || prev.type === 'train' || prev.type === 'bus') && curr.type === 'walk') {
+      const transitDest = prev.destination?.name || prev.destinationName || '';
+      const walkOrigin = curr.stationName || curr.stopName || '';
+      if (transitDest && walkOrigin && transitDest !== walkOrigin) {
+        // Align walk origin to match where the transit leg actually drops off
+        curr.stationName = transitDest;
+        curr.stopName = transitDest;
       }
     }
   }
@@ -2754,9 +2804,22 @@ export default async function handler(req, res) {
       }
     }
 
-    // Fallback to stored Redis IDs only when coordinate detection returns nothing
-    if (!trainStopId) trainStopId = kvPrefs?.trainStopId || null;
-    if (!tramStopId) tramStopId = kvPrefs?.tramStopId || null;
+    // Honour explicit user-configured stop IDs from Transit Stop IDs section.
+    // Coordinate detection picks the physically closest stop, but user may
+    // deliberately choose a different station when the distance difference
+    // is marginal. User intent takes priority over auto-detection.
+    if (kvPrefs?.trainStopId && kvPrefs.trainStopId !== trainStopId) {
+      trainStopId = kvPrefs.trainStopId;
+      stopDetectionSource = 'user-configured';
+    } else if (!trainStopId) {
+      trainStopId = kvPrefs?.trainStopId || null;
+    }
+    if (kvPrefs?.tramStopId && kvPrefs.tramStopId !== tramStopId) {
+      tramStopId = kvPrefs.tramStopId;
+      if (!stopDetectionSource) stopDetectionSource = 'user-configured';
+    } else if (!tramStopId) {
+      tramStopId = kvPrefs?.tramStopId || null;
+    }
     if (!busStopId) busStopId = kvPrefs?.busStopId || null;
     if (!ferryStopId) ferryStopId = kvPrefs?.ferryStopId || null;
     if (!stopDetectionSource && (trainStopId || tramStopId)) stopDetectionSource = 'stored';
@@ -3435,14 +3498,58 @@ export default async function handler(req, res) {
         const lockHasData = trains.some(t => t.isLive && (t.lineName === preferredTrainLine || t.destination === preferredTrainLine));
         if (lockHasData) selectedTrainLine = preferredTrainLine;
       }
-      if (selectedTrainLine && trainLeg && !trainLeg.lineName) {
-        trainLeg.lineName = selectedTrainLine;
+      if (selectedTrainLine && trainLeg) {
+        // v5.9.0: Line-station validation. When the route engine set a line
+        // name that doesn't match ANY live departure at the detected station,
+        // override it with the actual dominant line. This prevents mismatches
+        // when the station changes (e.g. address change detects a station on
+        // a different line group) but the engine still holds a stale line.
+        if (trainLeg.lineName && trainLeg.lineName !== selectedTrainLine) {
+          const engineLineHasDepartures = trains.some(t =>
+            t.isLive && (t.lineName === trainLeg.lineName || t.destination === trainLeg.lineName)
+          );
+          if (!engineLineHasDepartures) {
+            trainLeg.lineName = selectedTrainLine;
+          }
+        } else if (!trainLeg.lineName) {
+          trainLeg.lineName = selectedTrainLine;
+        }
+      }
+      // v5.10.1: Destination reachability validation. The selected train line
+      // must serve the WORK-SIDE station (alighting point), not just the
+      // boarding station. Lines in FLINDERS_ONLY_LINE_CODES terminate before
+      // the City Loop and cannot reach City Loop stations.
+      const CITY_LOOP_STATION_CODES = new Set(['PAR', 'MCE', 'FGS']);
+      const workRequiresCityLoop = CITY_LOOP_STATION_CODES.has(workTrainStopId);
+      if (workRequiresCityLoop && selectedTrainLine && trainLeg) {
+        const selCode = Object.entries(METRO_LINE_NAMES)
+          .find(([, name]) => name === selectedTrainLine)?.[0];
+        if (selCode && FLINDERS_ONLY_LINE_CODES.has(selCode)) {
+          const reachableDeps = trains.filter(t => {
+            if (!t.isLive) return false;
+            const dc = Object.entries(METRO_LINE_NAMES)
+              .find(([, n]) => n === t.lineName || n === t.destination)?.[0];
+            return dc && !FLINDERS_ONLY_LINE_CODES.has(dc);
+          });
+          if (reachableDeps.length > 0) {
+            const counts = {};
+            for (const t of reachableDeps) {
+              const ln = t.lineName || t.destination;
+              if (ln) counts[ln] = (counts[ln] || 0) + 1;
+            }
+            const best = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+            selectedTrainLine = best[0]?.[0] || selectedTrainLine;
+            trainLeg.lineName = selectedTrainLine;
+          } else {
+            // No departures reach City Loop — use the shared terminus
+            const fallback = getStopNameById('FSS') || VIC_METRO_STATIONS.FSS?.name || 'City';
+            const dest = fallback.replace(/\s+Station$/i, '');
+            if (trainLeg.destination) trainLeg.destination.name = dest;
+            trainLeg.destinationName = dest;
+          }
+        }
       }
     } else if (trainLeg && !trainLeg.lineName && preferredTrainLine) {
-      // No live data this cycle — fall back to the KV lock if the stored
-      // station matches the current engine station (staleness already
-      // checked above). This is what prevents the line-name-to-"Train"
-      // title flip between consecutive renders.
       trainLeg.lineName = preferredTrainLine;
     }
 
@@ -4067,6 +4174,27 @@ export default async function handler(req, res) {
       maxDelayMinutes,
       hasLiveData: hasAnyLiveData
     });
+    // v5.10.2: Compute route-filtered disruptions BEFORE response object so the
+    // disruption boolean flag, confidence score, and services badge all react.
+    const userStopIds = new Set([
+      ...(trainStopId ? (VIC_METRO_STATIONS[trainStopId]?.platforms || []) : []),
+      ...(tramStopId ? [tramStopId] : []),
+      ...(busStopId ? [busStopId] : [])
+    ]);
+    const routeFilteredDisruptions = (disruptions || [])
+      .filter(d => {
+        if (!d.affectedRoutes?.length && !d.affectedStops?.length) return true;
+        if (d.affectedStops?.some(s => userStopIds.has(s))) return true;
+        return false;
+      })
+      .map(d => ({
+        title: sanitiseDisruptionLabel(d.title || d.headerText || 'Alert'),
+        description: sanitiseDisruptionLabel((d.description || '').substring(0, 300)),
+        effect: d.effect,
+        mode: d.mode
+      }));
+    const hasActiveDisruptions = routeFilteredDisruptions.length > 0;
+
     const dashboardData = {
       location: displayHome,
       current_time: `${currentTime}${amPm}`,
@@ -4079,8 +4207,9 @@ export default async function handler(req, res) {
       umbrella: lifestyle?.suggestions?.some(s => s.item === 'umbrella' && s.active) || weatherData?.umbrella || false,
       status_type: statusType,
       delay_minutes: delayMinutes,
-      // V13.6: Include disruption text for badge display
-      disruption: statusType === 'disruption' || statusType === 'delay',
+      // v5.10.2: disruption flag reflects BOTH journey-level status AND active
+      // route-filtered disruptions. The header services badge reads this flag.
+      disruption: statusType === 'disruption' || statusType === 'delay' || hasActiveDisruptions,
       disruption_text,
       arrive_by: displayArrival,
       _calculatedArrival: calculatedArrival,  // V13.6: Stable arrival time from journey calculation
@@ -4115,9 +4244,12 @@ export default async function handler(req, res) {
       })(),
       // Cafe status — independent of commute window. Shows open/closed and cafe name.
       cafe_name: (() => {
+        // Prefer user's configured cafe address (their chosen name) over geocoded result.
+        // Google Places geocoding may resolve to a different nearby venue.
+        const userCafe = kvPrefs?.addresses?.cafe;
+        if (userCafe) return userCafe.split(',')[0].trim();
         const name = kvPrefs?.locations?.cafe?.name || kvPrefs?.cafe?.name || null;
         if (!name) return null;
-        // Extract short name (first part before comma)
         return name.split(',')[0].trim();
       })(),
       cafe_is_open: kvPrefs?.addresses?.cafe ? cafeIsOpen : null,
@@ -4453,6 +4585,24 @@ export default async function handler(req, res) {
           icon: weatherData.icon,
           umbrella: weatherData.umbrella
         } : null,
+
+        // v5.10.2: Use pre-computed route-filtered disruptions with sanitised labels
+        disruptions: routeFilteredDisruptions,
+        disruption_count: disruptions?.length || 0,
+
+        // v5.9.0: Route-filtered transit data consistent with journey legs.
+        // Admin departure cards should read this instead of raw.transit to
+        // avoid showing departures from a different route than the journey uses.
+        _processedTransit: {
+          trains: trains?.filter(t => t.isLive) || [],
+          trams: (() => {
+            const effectiveRoute = effectiveTramRoute || detectedTramRoute;
+            if (!effectiveRoute || !trams?.length) return trams?.filter(t => t.isLive) || [];
+            const matched = trams.filter(t => t.isLive && String(t.routeNumber) === String(effectiveRoute));
+            return matched.length > 0 ? matched : trams.filter(t => t.isLive);
+          })(),
+          buses: buses?.filter(t => t.isLive) || []
+        },
 
         // Raw transit data (admin panel accesses raw.transit.trains etc.)
         raw: {

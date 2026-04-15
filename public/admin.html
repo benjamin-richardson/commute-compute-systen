@@ -2849,6 +2849,20 @@
                         </div>
                     </div>
 
+                    <!-- v5.9.0: Disruption Alerts Card -->
+                    <div id="disruption-alerts-card" class="card" style="display: none; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 12px; padding: 20px;">
+                        <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
+                            <div style="width: 40px; height: 40px; border-radius: 10px; background: rgba(239, 68, 68, 0.2); display: flex; align-items: center; justify-content: center;">
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                            </div>
+                            <div>
+                                <h3 style="font-size: 16px; font-weight: 600; color: #ef4444; margin: 0;">Travel Alerts</h3>
+                                <span style="font-size: 12px; color: #cbd5e1;" id="disruption-count">Active disruptions</span>
+                            </div>
+                        </div>
+                        <div id="disruption-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
+                    </div>
+
                     <!-- Weather Card -->
                     <div class="card" style="background: rgba(30, 41, 59, 0.8); border-radius: 12px; padding: 20px;">
                         <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
@@ -3347,7 +3361,7 @@
                     A fully self-hosted smart transit display system for Australian public transport. Each user deploys their own complete stack with zero external dependencies. Features device pairing via Redis for persistent configuration across serverless invocations.
                 </p>
                 <div style="display: flex; gap: 12px; flex-wrap: wrap;">
-                    <span id="cc-badge-system-version" style="padding: 6px 14px; background: rgba(79, 178, 142, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #4fb28e;">v5.9.9</span>
+                    <span id="cc-badge-system-version" style="padding: 6px 14px; background: rgba(79, 178, 142, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #4fb28e;">v5.10.2</span>
                     <span id="cc-badge-renderer-version" style="padding: 6px 14px; background: rgba(102, 126, 234, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #667eea;">CCDash&#8482; v3.2</span>
                     <span id="cc-badge-firmware-version" style="padding: 6px 14px; background: rgba(251, 191, 36, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #fbbf24;">CCFirm&#8482; CC-FW-8.1.0</span>
                     <span style="padding: 6px 14px; background: rgba(168, 85, 247, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #a855f7;">Redis</span>
@@ -3870,7 +3884,7 @@
                     </h3>
                     <div style="font-family: 'JetBrains Mono', monospace; font-size: 10px; background: rgba(0,0,0,0.3); padding: 16px; border-radius: 6px; overflow-x: auto;">
                         <pre style="margin: 0; color: #cbd5e1; line-height: 1.5;">
-                               <span style="color: #4fb28e;">COMMUTE COMPUTE SYSTEM ARCHITECTURE v5.9.9</span>
+                               <span style="color: #4fb28e;">COMMUTE COMPUTE SYSTEM ARCHITECTURE v5.10.2</span>
 
     <span style="color: #fbbf24;">USER SETUP</span>                        <span style="color: #a855f7;">PERSISTENT STORAGE</span>                    <span style="color: #667eea;">DEVICE</span>
         |                                      |                                   |
@@ -4024,7 +4038,7 @@
                 </div>
                 <div style="display: grid; gap: 10px; font-size: 13px; color: #cbd5e1; line-height: 1.6;">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                        <span style="padding: 3px 8px; background: rgba(79, 178, 142, 0.2); border-radius: 6px; font-size: 11px; font-weight: 600; color: #4fb28e;">v5.9.9</span>
+                        <span style="padding: 3px 8px; background: rgba(79, 178, 142, 0.2); border-radius: 6px; font-size: 11px; font-weight: 600; color: #4fb28e;">v5.10.2</span>
                         <strong>docs/ARCHITECTURE.md</strong> — Complete system architecture (20+ sections)
                     </div>
                     <div style="display: flex; align-items: center; gap: 8px;">
@@ -4089,7 +4103,7 @@
                     </div>
                     <div style="padding: 15px; background: rgba(236, 72, 153, 0.15); border-radius: 8px; text-align: center;">
                         <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px;">System Version</div>
-                        <div id="cc-grid-system-version" style="font-size: 20px; font-weight: 700; color: #ec4899;">v5.9.9</div>
+                        <div id="cc-grid-system-version" style="font-size: 20px; font-weight: 700; color: #ec4899;">v5.10.2</div>
                     </div>
                 </div>
 
@@ -5789,7 +5803,24 @@
                     } else {
                         document.getElementById('weather-display').innerHTML = '<div class="no-data">Weather data unavailable</div>';
                     }
-                    
+
+                    // v5.9.0: Update disruption alerts
+                    const disruptionCard = document.getElementById('disruption-alerts-card');
+                    const disruptionList = document.getElementById('disruption-list');
+                    const disruptionCount = document.getElementById('disruption-count');
+                    if (scData.disruptions && scData.disruptions.length > 0) {
+                        disruptionCard.style.display = 'block';
+                        disruptionCount.textContent = `${scData.disruptions.length} active alert${scData.disruptions.length > 1 ? 's' : ''}`;
+                        disruptionList.innerHTML = scData.disruptions.map(d => `
+                            <div style="padding: 10px; background: rgba(239,68,68,0.08); border-radius: 8px;">
+                                <div style="font-weight: 600; font-size: 13px; color: #f1f5f9;">${sanitize(d.title)}</div>
+                                ${d.description ? `<div style="font-size: 12px; color: #cbd5e1; margin-top: 4px;">${sanitize(d.description.substring(0, 150))}${d.description.length > 150 ? '...' : ''}</div>` : ''}
+                            </div>
+                        `).join('');
+                    } else {
+                        disruptionCard.style.display = 'none';
+                    }
+
                     // Update coffee decision
                     updateCoffeeFromCommuteCompute(scData.coffee, scData.summary);
                     
@@ -5961,8 +5992,13 @@
                             <div style="font-size: 24px; font-weight: 700; color: #667eea;">${sanitize(String(tramLeg.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
-            } else if (scData.raw?.transit?.trams?.length > 0) {
-                const nextTram = scData.raw.transit.trams[0];
+            } else if ((scData._processedTransit?.trams?.length > 0) || (scData.raw?.transit?.trams?.length > 0)) {
+                // v5.9.0: Prefer route-filtered _processedTransit over raw feed data.
+                // Raw feed may contain departures from a different route at the same stop.
+                const tramSource = scData._processedTransit?.trams?.length > 0
+                    ? scData._processedTransit.trams
+                    : scData.raw.transit.trams;
+                const nextTram = tramSource[0];
                 tramEl.innerHTML = `
                     <div style="display: flex; flex-direction: column; gap: 12px;">
                         <div style="display: flex; justify-content: space-between; align-items: center; padding: 12px; background: rgba(0,0,0,0.2); border-radius: 8px;">
@@ -10844,7 +10880,7 @@
                     const rendererVersion = v.components?.renderer?.version || 'v3.2';
                     const firmwareVersion = v.components?.firmware?.version || 'CC-FW-8.1.0';
                     const buildDate = v.date || new Date().toISOString().split('T')[0];
-                    const systemVersion = v.system?.version || '5.9.9';
+                    const systemVersion = v.system?.version || '5.10.2';
 
                     // Global footer
                     document.getElementById('cc-footer-commutecompute-version').textContent = scVersion;
@@ -10889,7 +10925,7 @@
                     document.getElementById('cc-footer-commutecompute-version').textContent = 'v4.1';
                     document.getElementById('cc-footer-renderer-version').textContent = 'v3.2';
                     document.getElementById('cc-footer-build-date').textContent = new Date().toISOString().split('T')[0];
-                    document.getElementById('cc-footer-system-version').textContent = 'v5.9.9';
+                    document.getElementById('cc-footer-system-version').textContent = 'v5.10.2';
                 });
         }
 
@@ -10990,7 +11026,7 @@
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">System</span>
-                    <span class="cc-footer-version-value" id="cc-footer-system-version">v5.9.9</span>
+                    <span class="cc-footer-version-value" id="cc-footer-system-version">v5.10.2</span>
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">Build</span>

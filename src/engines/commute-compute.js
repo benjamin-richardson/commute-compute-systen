@@ -1455,7 +1455,16 @@ export class CommuteCompute {
     
     // Strategy 2: Multi-modal routes (tram → train, etc.)
     const multiModalRoutes = await this.findMultiModalRoutes(homeStops, workStops, allStops, locations, includeCoffee);
-    routes.push(...multiModalRoutes);
+    // v5.9.0: Reject multi-modal routes that are slower than the fastest direct
+    // route (with 3-min buffer for transfer convenience). A multi-modal journey
+    // with a long transfer walk that doesn't save time is not a viable option.
+    const fastestDirectTime = directRoutes.reduce(
+      (min, r) => r.totalMinutes < min ? r.totalMinutes : min, Infinity
+    );
+    const viableMultiModal = fastestDirectTime < Infinity
+      ? multiModalRoutes.filter(r => r.totalMinutes <= fastestDirectTime + 3)
+      : multiModalRoutes;
+    routes.push(...viableMultiModal);
     
     // v1.42: Sort by weighted score per Dev Rules Section 23.9.2
     // Weights: 40% time, 25% transfers, 20% walking, 15% reliability
@@ -1663,7 +1672,17 @@ export class CommuteCompute {
       const coffeeTime = includeCoffee ? 4 : 0;
       const walkToTram = includeCoffee ? 2 : Math.ceil(homeTram.distance / 80);
       const tramTime = this.estimateTransitTime(homeTram, nearbyTrams[0]);
-      const walkToTrain = 2;
+      // v5.9.0: Scale walk transfer time from actual haversine distance between
+      // the tram alighting stop and the train station. The previous hardcoded
+      // 2-min value underestimated transfers that span 300m+ (the interchange
+      // threshold). Walking speed 80m/min per DEVELOPMENT-RULES §23.13.
+      // TRANSFER_WALK_MULTIPLIER accounts for stairs, barriers, crossings.
+      const tramToTrainDist = nearbyTrams[0]
+        ? this.haversineDistance(nearbyTrams[0].lat, nearbyTrams[0].lon, trainStation.lat, trainStation.lon)
+        : (homeTram.lat && trainStation.lat
+            ? this.haversineDistance(homeTram.lat, homeTram.lon, trainStation.lat, trainStation.lon)
+            : 160);
+      const walkToTrain = Math.max(2, Math.ceil((tramToTrainDist * TRANSFER_WALK_MULTIPLIER) / 80));
       const trainTime = this.estimateTransitTime(trainStation, workTrain);
       const walkToWork = Math.ceil(workTrain.distance / 80);
 
