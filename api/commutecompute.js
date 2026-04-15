@@ -1625,14 +1625,10 @@ function buildJourneyLegs(route, transitData, coffeeDecision, currentTime, locat
   // list refers to a time tomorrow — NOT today. Append a +1 marker so
   // the rendered AM/PM time is unambiguous ("7:45am+1" reads as
   // "7:45am tomorrow"). The affix is stripped by the renderer if the
-  // layout cannot fit it; the marker is short enough to fit the time box.
-  if (options.isTomorrowCommute) {
-    for (const l of legs) {
-      if (l.departTime && typeof l.departTime === 'string' && !l.departTime.includes('+1')) {
-        l.departTime = l.departTime + '+1';
-      }
-    }
-  }
+  // v5.10.1: Removed "+1" tomorrow suffix from departure times.
+  // The user glances at the panel for live departure times — "tomorrow"
+  // context is not relevant. Forward-looking info is limited to disruption
+  // alerts (e.g. scheduled works after 6pm affecting the route).
 
   // v5.9.0: Leg interdependency chain validation.
   // Each transit leg's boarding location must connect to the previous leg's
@@ -3500,11 +3496,49 @@ export default async function handler(req, res) {
         }
       }
     } else if (trainLeg && !trainLeg.lineName && preferredTrainLine) {
-      // No live data this cycle — fall back to the KV lock if the stored
-      // station matches the current engine station (staleness already
-      // checked above). This is what prevents the line-name-to-"Train"
-      // title flip between consecutive renders.
       trainLeg.lineName = preferredTrainLine;
+    }
+
+    // v5.10.1: Destination reachability validation. The selected train line
+    // must actually serve the WORK-SIDE station (alighting point), not just
+    // the home-side station (boarding point). Lines in FLINDERS_ONLY_LINE_CODES
+    // terminate before the City Loop and cannot reach City Loop stations.
+    // When the work station requires City Loop access and the selected line
+    // can't provide it, re-select from departures that CAN reach the
+    // destination, or fall back to the common terminus all lines share.
+    const CITY_LOOP_STATION_CODES = new Set(['PAR', 'MCE', 'FGS', 'FSG']);
+    const workStationRequiresCityLoop = CITY_LOOP_STATION_CODES.has(workTrainStopId);
+    if (workStationRequiresCityLoop && selectedTrainLine && trainLeg) {
+      // Extract line code from selectedTrainLine (e.g., "Sandringham" → "SHM")
+      const selectedLineCode = Object.entries(METRO_LINE_NAMES)
+        .find(([code, name]) => name === selectedTrainLine)?.[0];
+      if (selectedLineCode && FLINDERS_ONLY_LINE_CODES.has(selectedLineCode)) {
+        // Selected line cannot reach City Loop — find one that can
+        const reachableDeps = trains.filter(t => {
+          if (!t.isLive) return false;
+          const depCode = Object.entries(METRO_LINE_NAMES)
+            .find(([c, n]) => n === t.lineName || n === t.destination)?.[0];
+          return depCode && !FLINDERS_ONLY_LINE_CODES.has(depCode);
+        });
+        if (reachableDeps.length > 0) {
+          // Re-select from departures that can reach City Loop
+          const reachableLineCounts = {};
+          for (const t of reachableDeps) {
+            const ln = t.lineName || t.destination;
+            if (ln) reachableLineCounts[ln] = (reachableLineCounts[ln] || 0) + 1;
+          }
+          const reachableEntries = Object.entries(reachableLineCounts).sort((a, b) => b[1] - a[1]);
+          selectedTrainLine = reachableEntries[0]?.[0] || selectedTrainLine;
+          if (trainLeg) trainLeg.lineName = selectedTrainLine;
+        } else {
+          // No departures can reach City Loop — fall back to the terminus
+          // all metro lines share (derived from GTFS reference, not hardcoded)
+          const fallbackDest = getStopNameById('FSS') || VIC_METRO_STATIONS.FSS?.name || 'City';
+          const shortDest = fallbackDest.replace(/\s+Station$/i, '');
+          if (trainLeg.destination) trainLeg.destination.name = shortDest;
+          trainLeg.destinationName = shortDest;
+        }
+      }
     }
 
     // V5.5.18: Detect City Loop disruption from service alerts.
