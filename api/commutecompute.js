@@ -56,6 +56,26 @@ const FLINDERS_ONLY_LINE_CODES = new Set([
 ]);
 
 /**
+ * v5.10.2: File-scope GTFS disruption label sanitiser. Converts raw GTFS-RT
+ * cause/effect enum values to user-friendly language. Used by both
+ * buildJourneyLegs (inner scope) and response assembly (outer scope).
+ */
+function sanitiseDisruptionLabel(text) {
+  if (!text) return text;
+  return text
+    .replace(/PlannedOccupation/gi, 'Planned Works')
+    .replace(/UnplannedOccupation/gi, 'Service Disruption')
+    .replace(/PartCancellation/gi, 'Partial Cancellation')
+    .replace(/ReducedService/gi, 'Reduced Service')
+    .replace(/SignificantDelays/gi, 'Significant Delays')
+    .replace(/StopNotServiced/gi, 'Stop Not Serviced')
+    .replace(/ServiceInformation/gi, 'Service Update')
+    .replace(/GeneralNotice/gi, 'Notice')
+    .replace(/RouteVariation/gi, 'Route Change')
+    .replace(/TrainReplacement/gi, 'Replacement Bus');
+}
+
+/**
  * v5.8.2 (H8-corrective): file-scope helper. Returns true if two location
  * strings refer to the same place, with tolerance for "Station"/"Stop"/
  * "Platform" suffixes, trailing punctuation, and whitespace variance. Used
@@ -4168,8 +4188,8 @@ export default async function handler(req, res) {
         return false;
       })
       .map(d => ({
-        title: sanitiseDisruptionText(d.title || d.headerText || 'Alert'),
-        description: sanitiseDisruptionText((d.description || '').substring(0, 300)),
+        title: sanitiseDisruptionLabel(d.title || d.headerText || 'Alert'),
+        description: sanitiseDisruptionLabel((d.description || '').substring(0, 300)),
         effect: d.effect,
         mode: d.mode
       }));
