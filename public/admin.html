@@ -11,7 +11,7 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-    <meta name="theme-color" content="#1a2744">
+    <meta name="theme-color" content="#0f172a">
 
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -19,22 +19,9 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/cc-tokens.css?v=5.14.3">
     <style>
-        :root {
-            --bg-primary: #1a2744;
-            --bg-secondary: #1e293b;
-            --bg-card: #2a3d5f;
-            --accent: #4fb28e;
-            --accent-hover: #6ec9a8;
-            --text-primary: #f1f5f9;
-            --text-secondary: #b8cbe0;
-            --text-muted: #9cb3cc;
-            --border: #3d5278;
-            --purple: #667eea;
-            --warning: #fbbf24;
-            --error: #ef4444;
-            --success: #22c55e;
-        }
+        /* §22.1 palette tokens provided by /cc-tokens.css — do not redeclare :root here */
 
         * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -771,7 +758,7 @@
             left: 0;
             right: 0;
             background: linear-gradient(180deg, rgba(26, 39, 68, 0.95) 0%, rgba(18, 28, 51, 0.98) 100%);
-            border-top: 1px solid #3d5278;
+            border-top: 1px solid var(--border-strong);
             padding: 10px 20px;
             z-index: 1000;
             backdrop-filter: blur(10px);
@@ -1984,13 +1971,13 @@
                                                 <input type="text" id="edit-home-input" class="form-input" placeholder="Enter home address" style="margin-bottom: 8px;" autocomplete="off">
                                                 <div id="edit-home-suggestions" class="autocomplete-dropdown" style="display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;border:1px solid #334155;border-radius:8px;max-height:200px;overflow-y:auto;z-index:100;"></div>
                                             </div>
-                                            <!-- v5.9.9 (EE2): optional direct-entry lat/lon escape hatch. If the
-                                                 server-side geocoder cannot resolve the address (free-tier providers
-                                                 rate-limit or block the serverless environment, see DEVELOPMENT-RULES.md
-                                                 §23.16), paste coordinates from any mapping service here and the
-                                                 admin preferences endpoint will write them verbatim to KV, bypassing
-                                                 the geocoder entirely. Leave both fields blank to fall through to
-                                                 the normal geocoding flow. -->
+                                            <!-- Optional direct-entry lat/lon escape hatch. If the server-side
+                                                 geocoder cannot resolve the address (free-tier providers rate-limit
+                                                 or block the serverless environment, see DEVELOPMENT-RULES.md §23.16),
+                                                 paste coordinates from any mapping service here and the admin
+                                                 preferences endpoint will write them verbatim to KV, bypassing the
+                                                 geocoder entirely. Leave both fields blank to fall through to the
+                                                 normal geocoding flow. -->
                                             <details style="margin-bottom: 8px;">
                                                 <summary style="font-size: 11px; opacity: 0.7; cursor: pointer;">Optional: paste lat/lon to bypass geocoding</summary>
                                                 <div style="display: flex; gap: 8px; margin-top: 6px;">
@@ -2029,7 +2016,7 @@
                                                     <input type="text" id="edit-cafe-input" class="form-input" placeholder="Enter cafe name/address" style="margin-bottom: 8px;" autocomplete="off">
                                                     <div id="edit-cafe-suggestions" class="autocomplete-dropdown" style="display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;border:1px solid #334155;border-radius:8px;max-height:200px;overflow-y:auto;z-index:100;"></div>
                                                 </div>
-                                                <!-- v5.9.9 (EE2): optional direct-entry lat/lon escape hatch -->
+                                                <!-- Optional direct-entry lat/lon escape hatch -->
                                                 <details style="margin-bottom: 8px;">
                                                     <summary style="font-size: 11px; opacity: 0.7; cursor: pointer;">Optional: paste lat/lon to bypass geocoding</summary>
                                                     <div style="display: flex; gap: 8px; margin-top: 6px;">
@@ -2061,7 +2048,7 @@
                                                 <input type="text" id="edit-work-input" class="form-input" placeholder="Enter work address" style="margin-bottom: 8px;" autocomplete="off">
                                                 <div id="edit-work-suggestions" class="autocomplete-dropdown" style="display:none;position:absolute;top:100%;left:0;right:0;background:#1e293b;border:1px solid #334155;border-radius:8px;max-height:200px;overflow-y:auto;z-index:100;"></div>
                                             </div>
-                                            <!-- v5.9.9 (EE2): optional direct-entry lat/lon escape hatch -->
+                                            <!-- Optional direct-entry lat/lon escape hatch -->
                                             <details style="margin-bottom: 8px;">
                                                 <summary style="font-size: 11px; opacity: 0.7; cursor: pointer;">Optional: paste lat/lon to bypass geocoding</summary>
                                                 <div style="display: flex; gap: 8px; margin-top: 6px;">
@@ -2133,12 +2120,11 @@
                         </div>
                     </div>
                     
-                    <!-- v5.9.0 (T8 / B10 + B12): Resolved inputs panel.
-                         Surfaces the stops, routes and lines the CC engine is
-                         actually using so drift between the config above and
-                         the rendered dashboard is visible. Populated from the
-                         most recent /api/commutecompute response (_liveDataDiag).
-                    -->
+                    <!-- Resolved inputs panel. Surfaces the stops, routes and
+                         lines the CC engine is actually using so drift between
+                         the config above and the rendered dashboard is visible.
+                         Populated from the most recent /api/commutecompute
+                         response (_liveDataDiag). -->
                     <div id="resolved-inputs-panel" style="margin-top: 20px; padding: 16px; background: rgba(15, 23, 42, 0.45); border: 1px solid rgba(99, 102, 241, 0.35); border-radius: 10px;">
                         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
                             <svg class="icon-sm"><use href="#icon-info"/></svg>
@@ -2153,9 +2139,22 @@
                             <div>Detection source: <span id="resolved-detection-source">—</span></div>
                             <div id="resolved-tram-match-tier-row" style="display: none;">Tram match tier: <span id="resolved-tram-match-tier">—</span></div>
                             <div id="resolved-tram-feed-ids-row" style="display: none;">Feed stop IDs (15 m identity): <span id="resolved-tram-feed-ids">—</span></div>
+                            <!-- v5.15.0 (J2): plural preference surface. Shows
+                                 the `acceptableRouteIds` + `acceptableAlightingStopIds`
+                                 arrays coming off the first transit leg of the
+                                 current journey_legs, plus the plural-pref
+                                 context fingerprint the engine resolved. An
+                                 array of length 1 is the single-route case
+                                 (back-compat with v5.14.x behaviour); an array
+                                 of length ≥2 indicates the user has configured
+                                 multiple acceptable routes for this mode. -->
+                            <div id="resolved-plural-routes-row" style="display: none;">Acceptable routes: <span id="resolved-plural-routes">—</span></div>
+                            <div id="resolved-plural-alighting-row" style="display: none;">Acceptable alighting stops: <span id="resolved-plural-alighting">—</span></div>
+                            <div id="resolved-plural-context-row" style="display: none;">Pref context fingerprint: <span id="resolved-plural-context">—</span></div>
+                            <div id="resolved-plural-mismatch-row" style="display: none; color: #fca5a5;">Context mismatch: <span id="resolved-plural-mismatch">—</span></div>
                         </div>
-                        <!-- v5.9.2 (X6): Low-confidence warning strip. Shown ONLY when
-                             tram route identification fell to coord-proximity-only. -->
+                        <!-- Low-confidence warning strip. Shown ONLY when tram
+                             route identification fell to coord-proximity-only. -->
                         <div id="resolved-tram-low-confidence-warning" style="display: none; margin-top: 10px; padding: 10px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 6px; font-size: 11px; color: #fca5a5;">
                             <strong>Low-confidence tram route</strong> — the live feed has no stop-level or 15 m coordinate-identity match for this stop. The selected route was chosen from trams passing within 300 m, which may include routes from parallel streets. Verify against <a href="https://transport.vic.gov.au/departures" target="_blank" rel="noopener" style="color: #fbbf24;">Transport Victoria</a> or <a href="https://www.tramtracker.com.au/" target="_blank" rel="noopener" style="color: #fbbf24;">TramTracker</a>.
                         </div>
@@ -2455,6 +2454,31 @@
                     <div id="station-overrides-message" style="display: none; margin-top: 12px; padding: 12px; border-radius: 8px; font-size: 13px;"></div>
                 </div>
 
+                <!-- v5.16.0 CC-FIX-13L: Plural-Pref Inline Edit Panel
+                     Renders the four (direction × modeClass) plural-pref slots
+                     surfaced by /api/admin/preferences GET, with comma-separated
+                     edit-in-place inputs that POST to /api/routes per slot.
+                     Symmetric to the wizard's PM additions (CC-FIX-13E). -->
+                <div class="card" id="cc-plural-prefs-panel" style="margin-bottom: 20px; background: linear-gradient(135deg, rgba(79, 178, 142, 0.08) 0%, rgba(102, 126, 234, 0.08) 100%); border-radius: 12px; border: 1px solid rgba(79, 178, 142, 0.2);">
+                    <div class="card-header" style="margin-bottom: 16px;">
+                        <span class="card-icon">
+                            <svg width="20" height="20" style="color: #4fb28e;"><use href="#icon-route"/></svg>
+                        </span>
+                        <h2>Route &amp; Stop Preferences (AM / PM)</h2>
+                        <button onclick="loadPluralPrefsPanel()" class="btn btn-secondary" style="margin-left: auto; padding: 6px 14px; font-size: 12px; display: flex; align-items: center; gap: 6px;">
+                            <svg width="14" height="14"><use href="#icon-refresh"/></svg>
+                            Reload
+                        </button>
+                    </div>
+                    <p style="margin-bottom: 16px; font-size: 13px; opacity: 0.8; line-height: 1.6;">
+                        Edit your preferred route ids and alighting stop ids per direction and mode. Comma-separate multiple values. AM means morning home-to-work; PM means evening work-to-home.
+                    </p>
+                    <div id="cc-plural-prefs-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px;">
+                        <div style="padding: 16px; opacity: 0.7; font-size: 13px;">Loading current preferences…</div>
+                    </div>
+                    <div id="cc-plural-prefs-message" aria-live="polite" role="status" style="display: none; margin-top: 12px; padding: 12px; border-radius: 8px; font-size: 13px;"></div>
+                </div>
+
                 <!-- Quick Actions Card -->
                 <div class="card" style="background: rgba(255,255,255,0.03);">
                     <div class="card-header" style="margin-bottom: 15px;">
@@ -2469,7 +2493,7 @@
                             <svg class="icon-sm"><use href="#icon-chart"/></svg> View Live Data
                         </button>
                         <a href="/preview.html" target="_blank" class="btn btn-secondary" style="padding: 15px; font-size: 14px; text-decoration: none; text-align: center;">
-                            <svg class="icon-sm"><use href="#icon-image"/></svg> TRMNL Display Preview
+                            <svg class="icon-sm"><use href="#icon-image"/></svg> Device Display Preview
                         </a>
                         <button onclick="clearConfig()" class="btn btn-secondary" style="padding: 15px; font-size: 14px; opacity: 0.7;">
                             <svg class="icon-sm"><use href="#icon-trash"/></svg> Reset Config
@@ -2644,14 +2668,14 @@
                 </div>
 
                 <!-- E-Ink Display Preview - Actual CCDash Rendered Output -->
-                <div id="eink-preview-panel" class="card" style="margin-bottom: 20px; background: #2a3d5f; border-radius: 12px; padding: 20px; border: 1px solid #3d5278;">
+                <div id="eink-preview-panel" class="card" style="margin-bottom: 20px; background: var(--bg-surface); border-radius: 12px; padding: 20px; border: 1px solid var(--border-strong);">
                     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
                         <div style="display: flex; align-items: center; gap: 12px;">
                             <div style="width: 40px; height: 40px; border-radius: 10px; background: #1a1a1a; display: flex; align-items: center; justify-content: center;">
                                 <svg width="22" height="22" style="color: white;"><use href="#icon-smartphone"/></svg>
                             </div>
                             <div>
-                                <h3 style="font-size: 16px; font-weight: 600; color: #f1f5f9; margin: 0;">TRMNL Display Preview</h3>
+                                <h3 style="font-size: 16px; font-weight: 600; color: #f1f5f9; margin: 0;">Device Display Preview</h3>
                                 <span style="font-size: 12px; color: #cbd5e1;">
                                     <span id="eink-device-name">TRMNL OG</span> • 
                                     <span id="eink-dimensions">800×480</span> • 
@@ -2672,13 +2696,13 @@
                     </div>
                     
                     <!-- Actual E-Ink Display Image from CCDash&#8482; Renderer -->
-                    <div id="eink-display-container" style="background: #1a1a1a; border-radius: 8px; padding: 16px; display: flex; justify-content: center; align-items: center; min-height: 300px;">
-                        <div id="eink-image-wrapper" style="position: relative; box-shadow: 0 4px 20px rgba(0,0,0,0.5); border-radius: 4px; overflow: hidden;">
+                    <div id="eink-display-container" style="background: var(--bg-surface); border-radius: 8px; padding: 16px; display: flex; justify-content: center; align-items: center; min-height: 300px;">
+                        <div id="eink-image-wrapper" style="position: relative; border-radius: 4px; overflow: hidden;">
                             <img id="eink-preview-image" 
                                  src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" 
-                                 alt="TRMNL Display Preview" 
+                                 alt="Device Display Preview" 
                                  crossorigin="anonymous"
-                                 style="display: block; max-width: 100%; height: auto; background: #f5f5f0; min-height: 200px;">
+                                 style="display: block; max-width: 100%; height: auto; background: #f5f5f0; min-height: 200px; object-fit: contain; image-rendering: pixelated; aspect-ratio: 5 / 3;">
                             <div id="eink-loading-overlay" style="position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(26,26,26,0.9); display: flex; flex-direction: column; align-items: center; justify-content: center; color: #cbd5e1;">
                                 <div class="spinner" style="margin-bottom: 12px;"></div>
                                 <span style="font-size: 13px;">Loading display...</span>
@@ -2849,7 +2873,7 @@
                         </div>
                     </div>
 
-                    <!-- v5.9.0: Disruption Alerts Card -->
+                    <!-- Disruption Alerts Card -->
                     <div id="disruption-alerts-card" class="card" style="display: none; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 12px; padding: 20px;">
                         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
                             <div style="width: 40px; height: 40px; border-radius: 10px; background: rgba(239, 68, 68, 0.2); display: flex; align-items: center; justify-content: center;">
@@ -2987,11 +3011,11 @@
                     <div style="display: flex; align-items: center; gap: 20px; flex-wrap: wrap;">
                         <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1;">
                             <svg width="14" height="14" style="color: #4fb28e;"><use href="#icon-check"/></svg>
-                            <span id="cc-header-engine-version">CommuteCompute Engine v4.2</span>
+                            <span id="cc-header-engine-version">CommuteCompute Engine v4.3</span>
                         </div>
                         <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1;">
                             <svg width="14" height="14" style="color: #4fb28e;"><use href="#icon-check"/></svg>
-                            <span id="cc-header-renderer-version">CCDash&#8482; Renderer v3.3</span>
+                            <span id="cc-header-renderer-version">CCDash&#8482; Renderer v3.4</span>
                         </div>
                         <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #cbd5e1;">
                             <svg width="14" height="14" style="color: #667eea;"><use href="#icon-settings"/></svg>
@@ -3361,8 +3385,8 @@
                     A fully self-hosted smart transit display system for Australian public transport. Each user deploys their own complete stack with zero external dependencies. Features device pairing via Redis for persistent configuration across serverless invocations.
                 </p>
                 <div style="display: flex; gap: 12px; flex-wrap: wrap;">
-                    <span id="cc-badge-system-version" style="padding: 6px 14px; background: rgba(79, 178, 142, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #4fb28e;">v5.11.0</span>
-                    <span id="cc-badge-renderer-version" style="padding: 6px 14px; background: rgba(102, 126, 234, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #667eea;">CCDash&#8482; v3.3</span>
+                    <span id="cc-badge-system-version" style="padding: 6px 14px; background: rgba(79, 178, 142, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #4fb28e;">v5.17.57</span>
+                    <span id="cc-badge-renderer-version" style="padding: 6px 14px; background: rgba(102, 126, 234, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #667eea;">CCDash&#8482; v3.4</span>
                     <span id="cc-badge-firmware-version" style="padding: 6px 14px; background: rgba(251, 191, 36, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #fbbf24;">CCFirm&#8482; CC-FW-8.1.0</span>
                     <span style="padding: 6px 14px; background: rgba(168, 85, 247, 0.2); border-radius: 20px; font-size: 12px; font-weight: 600; color: #a855f7;">Redis</span>
                 </div>
@@ -3382,7 +3406,7 @@
                 <div style="margin-bottom: 16px; padding: 16px; background: linear-gradient(135deg, rgba(79, 178, 142, 0.15) 0%, rgba(79, 178, 142, 0.05) 100%); border-radius: 10px; border: 1px solid rgba(79, 178, 142, 0.3);">
                     <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
                         <svg width="24" height="24" style="color: #4fb28e;"><use href="#icon-route"/></svg>
-                        <h3 id="cc-detail-engine-version" style="margin: 0; font-size: 16px; font-weight: 700; color: #4fb28e;">CommuteCompute&#8482; Engine v4.2</h3>
+                        <h3 id="cc-detail-engine-version" style="margin: 0; font-size: 16px; font-weight: 700; color: #4fb28e;">CommuteCompute&#8482; Engine v4.3</h3>
                     </div>
                     <p style="font-size: 13px; color: #e2e8f0; line-height: 1.7; margin-bottom: 12px;">
                         The intelligent journey planning core that optimises multi-modal routes across Australian public transport networks. CommuteCompute analyses real-time GTFS data, user preferences, and contextual factors to recommend the optimal departure time and route.
@@ -3411,7 +3435,7 @@
                 <div style="margin-bottom: 16px; padding: 16px; background: linear-gradient(135deg, rgba(102, 126, 234, 0.15) 0%, rgba(102, 126, 234, 0.05) 100%); border-radius: 10px; border: 1px solid rgba(102, 126, 234, 0.3);">
                     <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px;">
                         <svg width="24" height="24" style="color: #667eea;"><use href="#icon-sliders"/></svg>
-                        <h3 id="cc-detail-renderer-version" style="margin: 0; font-size: 16px; font-weight: 700; color: #667eea;">CCDash&#8482; Renderer v3.3</h3>
+                        <h3 id="cc-detail-renderer-version" style="margin: 0; font-size: 16px; font-weight: 700; color: #667eea;">CCDash&#8482; Renderer v3.4</h3>
                         <span id="renderer-lock-badge" style="padding: 3px 8px; background: rgba(34, 197, 94, 0.2); border-radius: 8px; font-size: 10px; font-weight: 600; color: #22c55e;">UNLOCKED</span>
                     </div>
                     <p style="font-size: 13px; color: #e2e8f0; line-height: 1.7; margin-bottom: 12px;">
@@ -3681,7 +3705,7 @@
                     <div style="display: flex; align-items: center; gap: 12px; padding: 12px; background: rgba(255,255,255,0.03); border-radius: 8px;">
                         <div style="width: 32px; height: 32px; background: #fbbf24; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px;">4</div>
                         <div style="flex: 1;">
-                            <div style="font-weight: 600; font-size: 14px;">CCDash&#8482; Renderer v3.3</div>
+                            <div style="font-weight: 600; font-size: 14px;">CCDash&#8482; Renderer v3.4</div>
                             <div style="font-size: 12px; color: #cbd5e1;">1-bit BMP generation, zone diffing, partial refresh optimisation</div>
                         </div>
                     </div>
@@ -3884,7 +3908,7 @@
                     </h3>
                     <div style="font-family: 'JetBrains Mono', monospace; font-size: 10px; background: rgba(0,0,0,0.3); padding: 16px; border-radius: 6px; overflow-x: auto;">
                         <pre style="margin: 0; color: #cbd5e1; line-height: 1.5;">
-                               <span style="color: #4fb28e;">COMMUTE COMPUTE SYSTEM ARCHITECTURE v5.11.0</span>
+                               <span style="color: #4fb28e;">COMMUTE COMPUTE SYSTEM ARCHITECTURE v5.17.57</span>
 
     <span style="color: #fbbf24;">USER SETUP</span>                        <span style="color: #a855f7;">PERSISTENT STORAGE</span>                    <span style="color: #667eea;">DEVICE</span>
         |                                      |                                   |
@@ -3910,7 +3934,7 @@
                                |       <span style="color: #667eea;">VERCEL SERVERLESS</span>        |                   |
                                |                               |                   |
                                |  +-------------------------+  |                   |
-                               |  |   <span style="color: #4fb28e;">CommuteCompute&#8482; v4.2</span>   |  |                   |
+                               |  |   <span style="color: #4fb28e;">CommuteCompute&#8482; v4.3</span>   |  |                   |
                                |  |   - Route optimisation  |  |                   |
                                |  |   - CoffeeDecision     |  |                   |
                                |  |   - Mode preferences    |  |                   |
@@ -3951,7 +3975,7 @@
                     </h3>
                     <div style="font-family: 'JetBrains Mono', monospace; font-size: 10px; background: rgba(0,0,0,0.3); padding: 16px; border-radius: 6px; overflow-x: auto;">
                         <pre style="margin: 0; color: #cbd5e1; line-height: 1.5;">
-                        <span style="color: #4fb28e;">COMMUTECOMPUTE ENGINE v4.2</span>
+                        <span style="color: #4fb28e;">COMMUTECOMPUTE ENGINE v4.3</span>
 
    +------------------+     +------------------+     +------------------+
    |   <span style="color: #fbbf24;">USER PREFS</span>     |     |   <span style="color: #667eea;">LIVE DATA</span>      |     |   <span style="color: #a855f7;">CONTEXT</span>        |
@@ -4038,7 +4062,7 @@
                 </div>
                 <div style="display: grid; gap: 10px; font-size: 13px; color: #cbd5e1; line-height: 1.6;">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                        <span style="padding: 3px 8px; background: rgba(79, 178, 142, 0.2); border-radius: 6px; font-size: 11px; font-weight: 600; color: #4fb28e;">v5.11.0</span>
+                        <span style="padding: 3px 8px; background: rgba(79, 178, 142, 0.2); border-radius: 6px; font-size: 11px; font-weight: 600; color: #4fb28e;">v5.17.57</span>
                         <strong>docs/ARCHITECTURE.md</strong> — Complete system architecture (20+ sections)
                     </div>
                     <div style="display: flex; align-items: center; gap: 8px;">
@@ -4091,11 +4115,11 @@
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px;">
                     <div style="padding: 15px; background: rgba(79, 178, 142, 0.15); border-radius: 8px; text-align: center;">
                         <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px;">CommuteCompute Engine</div>
-                        <div id="cc-grid-engine-version" style="font-size: 20px; font-weight: 700; color: #4fb28e;">v4.2</div>
+                        <div id="cc-grid-engine-version" style="font-size: 20px; font-weight: 700; color: #4fb28e;">v4.3</div>
                     </div>
                     <div style="padding: 15px; background: rgba(102, 126, 234, 0.15); border-radius: 8px; text-align: center;">
                         <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px;">CCDash&#8482; Renderer</div>
-                        <div id="cc-grid-renderer-version" style="font-size: 20px; font-weight: 700; color: #667eea;">v3.3</div>
+                        <div id="cc-grid-renderer-version" style="font-size: 20px; font-weight: 700; color: #667eea;">v3.4</div>
                     </div>
                     <div style="padding: 15px; background: rgba(251, 191, 36, 0.15); border-radius: 8px; text-align: center;">
                         <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px;">CCFirm&#8482; Firmware</div>
@@ -4103,7 +4127,7 @@
                     </div>
                     <div style="padding: 15px; background: rgba(236, 72, 153, 0.15); border-radius: 8px; text-align: center;">
                         <div style="font-size: 12px; opacity: 0.8; margin-bottom: 4px;">System Version</div>
-                        <div id="cc-grid-system-version" style="font-size: 20px; font-weight: 700; color: #ec4899;">v5.11.0</div>
+                        <div id="cc-grid-system-version" style="font-size: 20px; font-weight: 700; color: #ec4899;">v5.17.57</div>
                     </div>
                 </div>
 
@@ -4124,7 +4148,7 @@
 │          └─────────────────┼─────────────────┘                          │
 │                            ▼                                            │
 │   ┌─────────────────────────────────────────────────────────────────┐   │
-│   │                   CommuteCompute Engine v4.2                       │   │
+│   │                   CommuteCompute Engine v4.3                       │   │
 │   │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐              │   │
 │   │  │ Route       │  │ Coffee      │  │ Cafe Busy   │              │   │
 │   │  │ Recommender │  │ Decision    │  │ Detector    │              │   │
@@ -4133,7 +4157,7 @@
 │                                │                                        │
 │                                ▼                                        │
 │   ┌─────────────────────────────────────────────────────────────────┐   │
-│   │                   CCDash&#8482; Renderer v3.3                          │   │
+│   │                   CCDash&#8482; Renderer v3.4                          │   │
 │   │  • 800×480 1-bit BMP      • Zone-based partial refresh          │   │
 │   │  • V16.0 Dashboard Spec   • 60-second cycle                     │   │
 │   └────────────────────────────┬────────────────────────────────────┘   │
@@ -5776,33 +5800,78 @@
                     const isLive = (hasActualLiveData || hasGtfsRtDataSource) && !scData.fallbackMode;
                     // Store diagnostics for the banner to display reasons
                     window.ccLatestDiag = scData._liveDataDiag || null;
+                    // v5.14.6 (Part E2): canonical liveState enum from the server
+                    // is the single source of truth for every admin surface. The
+                    // three surfaces that previously diverged (banner, preview
+                    // chip, on-device status bar) now all read from this one
+                    // field so a load can never show conflicting verdicts.
+                    // Back-compat: if scData.liveState is absent (pre-v5.14.6
+                    // response), fall through to the legacy isLive derivation.
+                    // v5.14.7 E1: fallback is isomorphic to the server's
+                    // api/commutecompute.js:~5826 derivation so this chip can
+                    // never drift from the server's liveState enum even in the
+                    // degenerate case where the field is somehow omitted from
+                    // a response. Adds the 'partial-live' branch the legacy
+                    // fallback was missing (v5.14.6 only covered 'live' /
+                    // 'no-live' / 'no-key').
+                    const liveState = (typeof scData.liveState === 'string')
+                        ? scData.liveState
+                        : (isLive
+                            ? 'live'
+                            : (scData.isPartialLive === true
+                                ? 'partial-live'
+                                : (hasTransitKey ? 'no-live' : 'no-key')));
                     // Single source of truth for live/fallback status across the admin page.
                     window.ccLiveStatus = {
                         isLive,
+                        liveState,
                         hasActualLiveData,
                         hasTransitKey,
                         transitValidated,
                         fallbackMode: !!scData.fallbackMode
                     };
                     const dataMode = document.getElementById('data-mode');
-                    if (dataMode) dataMode.textContent = isLive ? 'Live Data' : (hasTransitKey ? 'No Live Data' : 'Timetable');
+                    if (dataMode) {
+                        dataMode.textContent =
+                            liveState === 'live' ? 'Live Data'
+                            : liveState === 'partial-live' ? 'Partial Live'
+                            : liveState === 'no-live' ? 'No Live Data'
+                            : 'Timetable';
+                    }
                     // FIX-6a: Update live dot colour and animation to match actual live state
+                    // (v5.14.6 Part E2: key off liveState so partial-live is amber
+                    // static, matching the on-device PARTIAL LIVE convention.)
                     const liveDot = document.querySelector('.live-indicator .live-dot');
                     if (liveDot) {
-                        liveDot.style.background = isLive ? 'var(--success)' : '#fbbf24';
-                        liveDot.style.animation = isLive ? 'pulse 1.5s infinite' : 'none';
+                        liveDot.style.background = liveState === 'live' ? 'var(--success)' : '#fbbf24';
+                        liveDot.style.animation = liveState === 'live' ? 'pulse 1.5s infinite' : 'none';
                     }
-                    // Update e-ink preview indicator to match actual data state
+                    // Update e-ink preview indicator to match actual data state.
+                    // v5.14.6 Part E2: four-way switch on liveState so the preview
+                    // chip is Live / Partial / Scheduled / No Key — aligned with
+                    // the on-device status bar and the top banner verdict.
                     const einkLiveText = document.getElementById('eink-live-text');
                     const einkLiveDot = document.getElementById('eink-live-dot');
                     const einkLiveInd = document.getElementById('eink-live-indicator');
                     if (einkLiveText && einkLiveDot && einkLiveInd) {
-                        if (isLive) {
+                        if (liveState === 'live') {
                             einkLiveText.textContent = 'Live';
                             einkLiveDot.style.background = '#22c55e';
                             einkLiveDot.style.animation = 'pulse 1.5s infinite';
                             einkLiveInd.style.background = 'rgba(34, 197, 94, 0.15)';
                             einkLiveInd.style.color = '#22c55e';
+                        } else if (liveState === 'partial-live') {
+                            einkLiveText.textContent = 'Partial';
+                            einkLiveDot.style.background = '#fbbf24';
+                            einkLiveDot.style.animation = 'none';
+                            einkLiveInd.style.background = 'rgba(251, 191, 36, 0.15)';
+                            einkLiveInd.style.color = '#fbbf24';
+                        } else if (liveState === 'no-key') {
+                            einkLiveText.textContent = 'No Key';
+                            einkLiveDot.style.background = '#fbbf24';
+                            einkLiveDot.style.animation = 'none';
+                            einkLiveInd.style.background = 'rgba(251, 191, 36, 0.15)';
+                            einkLiveInd.style.color = '#fbbf24';
                         } else {
                             einkLiveText.textContent = 'Scheduled';
                             einkLiveDot.style.background = '#fbbf24';
@@ -5824,7 +5893,7 @@
                         document.getElementById('weather-display').innerHTML = '<div class="no-data">Weather data unavailable</div>';
                     }
 
-                    // v5.9.0: Update disruption alerts
+                    // Update disruption alerts
                     const disruptionCard = document.getElementById('disruption-alerts-card');
                     const disruptionList = document.getElementById('disruption-list');
                     const disruptionCount = document.getElementById('disruption-count');
@@ -5932,9 +6001,23 @@
                 if (lastUpdated) {
                     lastUpdated.textContent = `Last updated: ${new Date().toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit' })} (error)`;
                 }
+                // CC-FIX-16D: clear perpetual loading states — only the success
+                // path normally sets these; on error they stay forever otherwise.
+                const _liveTextEl = document.getElementById('eink-live-text');
+                if (_liveTextEl) _liveTextEl.textContent = 'Error';
+                const _liveDotEl = document.getElementById('eink-live-dot');
+                if (_liveDotEl) _liveDotEl.style.background = '#ef4444';
+                const _journeyConfigEl = document.getElementById('journey-config-summary');
+                if (_journeyConfigEl && _journeyConfigEl.textContent.includes('Loading'))
+                    _journeyConfigEl.textContent = 'Unable to load journey configuration.';
+                const _loadingOverlayEl = document.getElementById('eink-loading-overlay');
+                if (_loadingOverlayEl) _loadingOverlayEl.style.display = 'none';
+                const _dataModeEl = document.getElementById('data-mode');
+                if (_dataModeEl && _dataModeEl.textContent === 'Loading...')
+                    _dataModeEl.textContent = 'Error';
             }
         }
-        
+
         // Update departures from CommuteCompute response
         function updateCommuteComputeDepartures(scData) {
             const trainEl = document.getElementById('train-departures');
@@ -5982,7 +6065,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">${sanitize(trainLeg.title)}</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(trainLeg.subtitle)}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #4fb28e;">${sanitize(String(trainLeg.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #4fb28e;">${sanitize(String(Math.max(0, trainLeg.durationMinutes ?? trainLeg.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             } else if (scData.raw?.transit?.trains?.length > 0) {
@@ -5994,7 +6077,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">Next Train</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(nextTrain.destination || nextTrain.lineName || 'Scheduled')}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #4fb28e;">${sanitize(String(nextTrain.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #4fb28e;">${sanitize(String(Math.max(0, nextTrain.durationMinutes ?? nextTrain.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             } else {
@@ -6009,11 +6092,11 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">${sanitize(tramLeg.title)}</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(tramLeg.subtitle)}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #667eea;">${sanitize(String(tramLeg.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #667eea;">${sanitize(String(Math.max(0, tramLeg.durationMinutes ?? tramLeg.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             } else if ((scData._processedTransit?.trams?.length > 0) || (scData.raw?.transit?.trams?.length > 0)) {
-                // v5.9.0: Prefer route-filtered _processedTransit over raw feed data.
+                // Prefer route-filtered _processedTransit over raw feed data.
                 // Raw feed may contain departures from a different route at the same stop.
                 const tramSource = scData._processedTransit?.trams?.length > 0
                     ? scData._processedTransit.trams
@@ -6026,7 +6109,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">Next Tram</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(nextTram.destination || ('Route ' + (nextTram.routeNumber || '')) || 'Scheduled')}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #667eea;">${sanitize(String(nextTram.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #667eea;">${sanitize(String(Math.max(0, nextTram.durationMinutes ?? nextTram.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             } else {
@@ -6061,7 +6144,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">${sanitize(busLeg.title)}</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(busLeg.subtitle)}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #fbbf24;">${sanitize(String(busLeg.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #fbbf24;">${sanitize(String(Math.max(0, busLeg.durationMinutes ?? busLeg.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             } else if (scData.raw?.transit?.buses?.length > 0) {
@@ -6073,7 +6156,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">Next Bus</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(nextBus.destination || ('Route ' + (nextBus.routeNumber || '')) || 'Scheduled')}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #fbbf24;">${sanitize(String(nextBus.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #fbbf24;">${sanitize(String(Math.max(0, nextBus.durationMinutes ?? nextBus.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             }
@@ -6098,7 +6181,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">${sanitize(ferryLeg.title)}</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(ferryLeg.subtitle)}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #38bdf8;">${sanitize(String(ferryLeg.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #38bdf8;">${sanitize(String(Math.max(0, ferryLeg.durationMinutes ?? ferryLeg.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             } else if (scData.raw?.transit?.ferries?.length > 0) {
@@ -6110,7 +6193,7 @@
                                 <div style="font-weight: 600; font-size: 14px; color: #f1f5f9;">Next Ferry</div>
                                 <div style="font-size: 12px; color: #cbd5e1; margin-top: 2px;">${sanitize(nextFerry.destination || nextFerry.lineName || 'Scheduled')}</div>
                             </div>
-                            <div style="font-size: 24px; font-weight: 700; color: #38bdf8;">${sanitize(String(nextFerry.minutes))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
+                            <div style="font-size: 24px; font-weight: 700; color: #38bdf8;">${sanitize(String(Math.max(0, nextFerry.durationMinutes ?? nextFerry.minutes ?? 0)))}<span style="font-size: 12px; font-weight: 400; color: #cbd5e1;"> min</span></div>
                         </div>
                     </div>`;
             }
@@ -6188,7 +6271,7 @@
                             <div style="font-size: 14px; font-weight: 500; color: ${stateColor};">${sanitize(leg.title)}</div>
                             <div style="font-size: 11px; color: #cbd5e1;">${sanitize(leg.subtitle)}</div>
                         </div>
-                        ${leg.type !== 'coffee' ? `<div style="font-size: 16px; font-weight: 600; color: #f1f5f9;">${sanitize(String(leg.minutes))} min</div>` : ''}
+                        ${leg.type !== 'coffee' ? `<div style="font-size: 16px; font-weight: 600; color: #f1f5f9;">${sanitize(String(leg.type === 'walk' ? leg.minutes : (leg.durationMinutes ?? leg.minutes)))} min</div>` : ''}
                     </div>`;
             });
             
@@ -6881,8 +6964,8 @@
         async function loadJourneySummary() {
             try {
                 const journey = await authFetch(BASE_URL + '/api/routes').then(r => r.json());
-                // v5.9.0 (T8): Cache latest /api/routes response so the Resolved
-                // Inputs panel can show preferredTramRoute / stationOverrides.
+                // Cache latest /api/routes response so the Resolved Inputs
+                // panel can show preferredTramRoute / stationOverrides.
                 window.ccLatestRoutes = journey || null;
                 try { updateResolvedInputsPanel(); } catch (e) { /* non-fatal */ }
                 if (journey?.success && journey?.route) {
@@ -7120,10 +7203,111 @@
                 
                 // Update config summary display
                 updateConfigSummary(prefs);
+
+                // v5.16.0 CC-FIX-13L: render the plural-pref inline-edit panel
+                // from the same fetched payload (avoids a second authenticated
+                // round-trip on every load).
+                try { renderPluralPrefsPanel(prefs.pluralPrefsByDirection); } catch (_e) { /* non-fatal */ }
             } else {
             }
         }
-        
+
+        // ─────────────────────────────────────────────────────────────────
+        // v5.16.0 CC-FIX-13L: plural-pref inline-edit panel
+        // Renders the four (direction × modeClass) slots returned by
+        // /api/admin/preferences and POSTs each slot to /api/routes using
+        // the shape the setup wizard already writes: { preferredRouteIds,
+        // preferredAlightingStopIds, commuteContext: { direction, modeClass } }.
+        // ─────────────────────────────────────────────────────────────────
+        function renderPluralPrefsPanel(pluralPrefsByDirection) {
+            const grid = document.getElementById('cc-plural-prefs-grid');
+            if (!grid) return;
+            const directions = [
+                { key: 'home-to-work', label: 'AM (home → work)' },
+                { key: 'work-to-home', label: 'PM (work → home)' }
+            ];
+            const modes = [
+                { key: 'tram', label: 'Tram' },
+                { key: 'train', label: 'Train' }
+            ];
+            const safe = pluralPrefsByDirection || {};
+            const cells = [];
+            directions.forEach((dir) => {
+                modes.forEach((mode) => {
+                    const slot = (safe[dir.key] && safe[dir.key][mode.key]) || { ids: [], stopIds: [] };
+                    const ids = Array.isArray(slot.ids) ? slot.ids.join(', ') : '';
+                    const stopIds = Array.isArray(slot.stopIds) ? slot.stopIds.join(', ') : '';
+                    const idsField = `cc-plural-ids-${dir.key}-${mode.key}`;
+                    const stopsField = `cc-plural-stops-${dir.key}-${mode.key}`;
+                    cells.push(`
+                        <div data-direction="${dir.key}" data-mode="${mode.key}" style="padding: 14px; background: rgba(0,0,0,0.18); border-radius: 8px;">
+                            <div style="font-weight: 600; font-size: 13px; margin-bottom: 10px; color: #f1f5f9;">
+                                ${dir.label} · ${mode.label}
+                            </div>
+                            <div class="form-group" style="margin-bottom: 8px;">
+                                <label class="form-label" style="font-size: 11px; opacity: 0.8;">Route ids (comma-separated)</label>
+                                <input type="text" id="${idsField}" class="form-input" value="${ids.replace(/"/g, '&quot;')}" placeholder="e.g. line-a, line-b">
+                            </div>
+                            <div class="form-group" style="margin-bottom: 10px;">
+                                <label class="form-label" style="font-size: 11px; opacity: 0.8;">Alighting stop ids (comma-separated)</label>
+                                <input type="text" id="${stopsField}" class="form-input" value="${stopIds.replace(/"/g, '&quot;')}" placeholder="optional">
+                            </div>
+                            <button onclick="savePluralPrefsSlot('${dir.key}', '${mode.key}')" class="btn btn-secondary" style="padding: 6px 12px; font-size: 12px;">
+                                Save
+                            </button>
+                        </div>
+                    `);
+                });
+            });
+            grid.innerHTML = cells.join('');
+        }
+
+        async function loadPluralPrefsPanel() {
+            try {
+                const response = await authFetch(BASE_URL + '/api/admin/preferences');
+                if (!response.ok) {
+                    showMessage('cc-plural-prefs-message', 'Failed to load preferences (' + response.status + ')', 'error');
+                    return;
+                }
+                const data = await response.json();
+                const prefs = data.preferences || data;
+                renderPluralPrefsPanel(prefs.pluralPrefsByDirection);
+            } catch (e) {
+                showMessage('cc-plural-prefs-message', 'Error loading preferences: ' + e.message, 'error');
+            }
+        }
+
+        async function savePluralPrefsSlot(direction, modeClass) {
+            const idsField = document.getElementById(`cc-plural-ids-${direction}-${modeClass}`);
+            const stopsField = document.getElementById(`cc-plural-stops-${direction}-${modeClass}`);
+            if (!idsField || !stopsField) return;
+            const splitCsv = (s) => String(s || '')
+                .split(',')
+                .map((t) => t.trim())
+                .filter((t) => t.length > 0);
+            const preferredRouteIds = splitCsv(idsField.value);
+            const preferredAlightingStopIds = splitCsv(stopsField.value);
+            try {
+                const response = await authFetch(BASE_URL + '/api/routes', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        preferredRouteIds,
+                        preferredAlightingStopIds,
+                        commuteContext: { direction, modeClass }
+                    })
+                });
+                const data = await response.json();
+                if (response.ok && data.success) {
+                    showMessage('cc-plural-prefs-message', 'Saved ' + direction + ' ' + modeClass, 'success');
+                } else {
+                    showMessage('cc-plural-prefs-message', 'Save failed: ' + (data.error || response.status), 'error');
+                }
+            } catch (e) {
+                showMessage('cc-plural-prefs-message', 'Error saving: ' + e.message, 'error');
+            }
+        }
+
         // Convert 24-hour time to 12-hour format (DEVELOPMENT-RULES 12.2)
         function formatTime12h(time24) {
             if (!time24) return '';
@@ -7189,15 +7373,15 @@
             
             // Update CommuteCompute status based on API validation
             updateCommuteComputeStatus(prefs);
-            // v5.9.0 (T8): populate the Resolved Inputs panel from the latest
-            // _liveDataDiag snapshot so drift between the user's config and
-            // the engine's chosen stops/routes is immediately visible.
+            // Populate the Resolved Inputs panel from the latest _liveDataDiag
+            // snapshot so drift between the user's config and the engine's
+            // chosen stops/routes is immediately visible.
             try { updateResolvedInputsPanel(); } catch (e) { /* non-fatal */ }
         }
 
         /**
-         * v5.9.0 (T8 / B10 + B12): Populate the Resolved Inputs panel from
-         * window.ccLatestDiag (which is set by the /api/commutecompute fetch
+         * Populate the Resolved Inputs panel from window.ccLatestDiag
+         * (which is set by the /api/commutecompute fetch
          * at line ~5707). Shows the engine-chosen train/tram/bus stops, the
          * preferred tram route, preferred train line, and top-3 nearest
          * candidate stations with distances so the user can see exactly why
@@ -7223,7 +7407,58 @@
             setText('resolved-bus-stop', diag.busStopId || '—');
             setText('resolved-detection-source', diag.stopDetectionSource || '—');
 
-            // v5.9.2 (X6): tram route selection confidence badge + low-confidence warning
+            // v5.15.0 (J2): populate plural preference surface from the
+            // current response's _liveDataDiag.preferences + the first
+            // transit leg's acceptableRouteIds / acceptableAlightingStopIds.
+            // All identity values (route ids, stop ids) flow from the live
+            // response — no hardcoded values here (enforced by the J4 audit).
+            try {
+                const legs = Array.isArray(window.ccLatestDiag?.journey_legs) ? window.ccLatestDiag.journey_legs : [];
+                const firstTransitLeg = legs.find(l => l && ['train', 'tram', 'bus', 'vline', 'ferry'].includes(l.type));
+                const pluralRoutes = firstTransitLeg && Array.isArray(firstTransitLeg.acceptableRouteIds) ? firstTransitLeg.acceptableRouteIds : [];
+                const pluralStops = firstTransitLeg && Array.isArray(firstTransitLeg.acceptableAlightingStopIds) ? firstTransitLeg.acceptableAlightingStopIds : [];
+                const prefs = diag.preferences || {};
+                const ctxFps = prefs.contextFingerprintByMode && typeof prefs.contextFingerprintByMode === 'object' ? prefs.contextFingerprintByMode : null;
+                const mismatchedModes = Array.isArray(prefs.mismatchedModes) ? prefs.mismatchedModes : [];
+
+                const routesRow = document.getElementById('resolved-plural-routes-row');
+                const alightingRow = document.getElementById('resolved-plural-alighting-row');
+                const contextRow = document.getElementById('resolved-plural-context-row');
+                const mismatchRow = document.getElementById('resolved-plural-mismatch-row');
+
+                if (pluralRoutes.length > 0 && routesRow) {
+                    routesRow.style.display = 'block';
+                    setText('resolved-plural-routes', pluralRoutes.join(', '));
+                } else if (routesRow) {
+                    routesRow.style.display = 'none';
+                }
+
+                if (pluralStops.length > 0 && alightingRow) {
+                    alightingRow.style.display = 'block';
+                    setText('resolved-plural-alighting', pluralStops.join(', '));
+                } else if (alightingRow) {
+                    alightingRow.style.display = 'none';
+                }
+
+                if (ctxFps && firstTransitLeg && contextRow) {
+                    const fp = ctxFps[firstTransitLeg.type];
+                    if (fp) {
+                        contextRow.style.display = 'block';
+                        setText('resolved-plural-context', fp);
+                    } else {
+                        contextRow.style.display = 'none';
+                    }
+                }
+
+                if (mismatchedModes.length > 0 && mismatchRow) {
+                    mismatchRow.style.display = 'block';
+                    setText('resolved-plural-mismatch', mismatchedModes.join(', '));
+                } else if (mismatchRow) {
+                    mismatchRow.style.display = 'none';
+                }
+            } catch (_pluralDisplayErr) { /* non-fatal */ }
+
+            // Tram route selection confidence badge + low-confidence warning
             const confidence = diag.tramRouteSelectionConfidence;
             const badgeEl = document.getElementById('resolved-tram-confidence-badge');
             const warningEl = document.getElementById('resolved-tram-low-confidence-warning');
@@ -7249,7 +7484,7 @@
                 warningEl.style.display = (confidence === 'coord-proximity-only') ? 'block' : 'none';
             }
 
-            // v5.9.2 (X6): Match tier + feed stop IDs rows
+            // Match tier + feed stop IDs rows
             const matchTierRow = document.getElementById('resolved-tram-match-tier-row');
             const matchTierEl = document.getElementById('resolved-tram-match-tier');
             if (matchTierEl && matchTierRow) {
@@ -7308,15 +7543,34 @@
                 ? status.hasTransitKey
                 : !!localStorage.getItem('cc-transit-api-key');
             const hasActualLiveData = !!status.hasActualLiveData;
-            
-            if (hasActualLiveData) {
+            // v5.14.6 (Part E2): read the canonical liveState enum from the
+            // live-status object. All admin surfaces (banner, preview chip,
+            // on-device status bar, per-leg tags) now key off this single
+            // field so the three top-line summaries can never disagree.
+            // Back-compat: if absent (pre-v5.14.6 or the sync-config-only
+            // path at line 7177), fall through to the legacy derivation.
+            const liveState = (typeof status.liveState === 'string')
+                ? status.liveState
+                : (hasActualLiveData ? 'live'
+                   : hasTransitKey && transitValidated ? 'no-live'
+                   : hasTransitKey ? 'no-key'
+                   : 'no-key');
+
+            if (liveState === 'live') {
                 banner.style.background = 'linear-gradient(135deg, rgba(79, 178, 142, 0.15) 0%, rgba(34, 197, 94, 0.15) 100%)';
                 banner.style.borderLeftColor = '#4fb28e';
                 iconContainer.style.background = '#22c55e';
                 iconContainer.innerHTML = '<svg width="18" height="18" style="color: white;"><use href="#icon-check"/></svg>';
                 title.textContent = 'CommuteCompute Active';
                 subtitle.textContent = 'Real-time journey calculation enabled';
-            } else if (hasTransitKey && transitValidated) {
+            } else if (liveState === 'partial-live') {
+                banner.style.background = 'linear-gradient(135deg, rgba(251, 191, 36, 0.15) 0%, rgba(245, 158, 11, 0.15) 100%)';
+                banner.style.borderLeftColor = '#fbbf24';
+                iconContainer.style.background = '#fbbf24';
+                iconContainer.innerHTML = '<svg width="18" height="18" style="color: white;"><use href="#icon-warning"/></svg>';
+                title.textContent = 'CommuteCompute Partial Live';
+                subtitle.textContent = 'Some transit legs using scheduled timetable data';
+            } else if (liveState === 'no-live' && hasTransitKey && transitValidated) {
                 banner.style.background = 'linear-gradient(135deg, rgba(251, 191, 36, 0.15) 0%, rgba(245, 158, 11, 0.15) 100%)';
                 banner.style.borderLeftColor = '#fbbf24';
                 iconContainer.style.background = '#fbbf24';
@@ -7324,6 +7578,7 @@
                 title.textContent = 'No Live Data';
                 subtitle.textContent = 'Using scheduled timetable data until live data resumes';
             } else if (hasTransitKey) {
+                // liveState === 'no-key' while a transit key exists = key not yet validated.
                 banner.style.background = 'linear-gradient(135deg, rgba(251, 191, 36, 0.15) 0%, rgba(245, 158, 11, 0.15) 100%)';
                 banner.style.borderLeftColor = '#fbbf24';
                 iconContainer.style.background = '#fbbf24';
@@ -7838,16 +8093,16 @@
             else if (field === 'state') config.state = value;
             localStorage.setItem('cc-config', JSON.stringify(config));
 
-            // v5.8.1: Refresh the Live Data tab journey-config banner so inline edits
+            // Refresh the Live Data tab journey-config banner so inline edits
             // to home/cafe/work/arrival/state are visible without a full page reload.
             try { updateLiveDataJourneyConfig(config); } catch (e) { /* non-fatal */ }
 
             cancelFieldEdit(field);
 
-            // v5.9.9 (EE2): optional direct-entry lat/lon escape hatch.
+            // Optional direct-entry lat/lon escape hatch.
             // When both lat and lon inputs are populated with parseable
             // finite numbers, include them in the POST body. The server-
-            // side EE1 handler will skip the geocoder entirely and write
+            // side handler will skip the geocoder entirely and write
             // the caller-supplied coord verbatim. If either field is
             // empty or invalid, fall through to the normal geocoding
             // flow by omitting lat/lon from the body.
@@ -7872,7 +8127,7 @@
             }
 
             // Persist to KV via API (geocodes addresses using pre-configured keys,
-            // or uses caller-supplied direct coord when v5.9.9 EE1 lat/lon provided)
+            // or uses caller-supplied direct coord when lat/lon provided)
             try {
                 showInlineEditMessage('Saving to server...', 'info');
                 var postBody = { field: field, value: value };
@@ -10896,11 +11151,11 @@
             fetch('/api/version')
                 .then(r => r.json())
                 .then(v => {
-                    const scVersion = v.components?.commutecompute?.version || 'v4.2';
-                    const rendererVersion = v.components?.renderer?.version || 'v3.3';
+                    const scVersion = v.components?.commutecompute?.version || 'v4.3';
+                    const rendererVersion = v.components?.renderer?.version || 'v3.4';
                     const firmwareVersion = v.components?.firmware?.version || 'CC-FW-8.1.0';
                     const buildDate = v.date || new Date().toISOString().split('T')[0];
-                    const systemVersion = v.system?.version || '5.11.0';
+                    const systemVersion = v.system?.version || '5.17.57';
 
                     // Global footer
                     document.getElementById('cc-footer-commutecompute-version').textContent = scVersion;
@@ -10942,10 +11197,10 @@
                     if (v.repoUrls) checkForUpstreamUpdates(systemVersion, v.repoUrls);
                 })
                 .catch(() => {
-                    document.getElementById('cc-footer-commutecompute-version').textContent = 'v4.2';
-                    document.getElementById('cc-footer-renderer-version').textContent = 'v3.3';
+                    document.getElementById('cc-footer-commutecompute-version').textContent = 'v4.3';
+                    document.getElementById('cc-footer-renderer-version').textContent = 'v3.4';
                     document.getElementById('cc-footer-build-date').textContent = new Date().toISOString().split('T')[0];
-                    document.getElementById('cc-footer-system-version').textContent = 'v5.11.0';
+                    document.getElementById('cc-footer-system-version').textContent = 'v5.17.57';
                 });
         }
 
@@ -11038,15 +11293,15 @@
                 <div class="cc-footer-version-item">
                     <div class="cc-footer-live-dot"></div>
                     <span class="cc-footer-version-label">CommuteCompute</span>
-                    <span class="cc-footer-version-value" id="cc-footer-commutecompute-version">v4.2</span>
+                    <span class="cc-footer-version-value" id="cc-footer-commutecompute-version">v4.3</span>
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">CCDash&#8482; Renderer</span>
-                    <span class="cc-footer-version-value" id="cc-footer-renderer-version">v3.3</span>
+                    <span class="cc-footer-version-value" id="cc-footer-renderer-version">v3.4</span>
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">System</span>
-                    <span class="cc-footer-version-value" id="cc-footer-system-version">v5.11.0</span>
+                    <span class="cc-footer-version-value" id="cc-footer-system-version">v5.17.57</span>
                 </div>
                 <div class="cc-footer-version-item">
                     <span class="cc-footer-version-label">Build</span>

@@ -378,7 +378,7 @@ export default async function handler(req, res) {
         });
       }
       
-      const zonesResult = renderZones(dashboardData, true); // Always force for demo
+      const zonesResult = await renderZones(dashboardData, true); // Always force for demo
       
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -419,8 +419,8 @@ export default async function handler(req, res) {
         });
       }
       
-      const zonesResult = renderZones(dashboardData, true);
-      
+      const zonesResult = await renderZones(dashboardData, true);
+
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('X-Journey-Mode', 'random');
@@ -522,7 +522,7 @@ export default async function handler(req, res) {
     }
     
     // Render zones
-    const zonesResult = renderZones(dashboardData, forceAll);
+    const zonesResult = await renderZones(dashboardData, forceAll);
     
     // Return zone data
     res.setHeader('Content-Type', 'application/json');

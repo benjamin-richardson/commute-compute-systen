@@ -32,6 +32,7 @@ import GtfsRealtimeBindings from 'gtfs-realtime-bindings';
 import { getTransitApiKey } from '../data/kv-preferences.js';
 import { VIC_METRO_STATIONS, getPlatformIds, VIC_TRAM_STOPS_WITH_COORDS } from '../data/vic/gtfs-reference.js';
 import { haversine } from '../utils/haversine.js';
+import { GTFS_RT_CACHE_TTL_MS } from '../utils/timing-constants.js';
 
 // State-aware transit API configuration
 // Each state with GTFS-RT support defines: baseUrl, auth headers, and mode mapping.
@@ -100,11 +101,13 @@ const VLINE_LINE_NAMES = {
  */
 // City Loop: Parliament (PAR), Melbourne Central (MCE), Flagstaff (FGS),
 // Southern Cross (SSS), Flinders Street (FSS) — all platform IDs from verified GTFS
-const CITY_LOOP_STOP_IDS = getPlatformIds('PAR', 'MCE', 'FGS', 'SSS', 'FSS');
+// v5.16.19 FIX-S2: exported for engine-plan destination correction in commutecompute.js
+export const CITY_LOOP_STOP_IDS = getPlatformIds('PAR', 'MCE', 'FGS', 'SSS', 'FSS');
 
 // Metro Tunnel: Arden (ARN), Parkville (PKV), State Library (STL),
 // Town Hall (THL), Anzac (AZC) — all platform IDs from verified GTFS
-const METRO_TUNNEL_STOP_IDS = getPlatformIds('ARN', 'PKV', 'STL', 'THL', 'AZC');
+// v5.16.19 FIX-S2: exported for engine-plan destination correction in commutecompute.js
+export const METRO_TUNNEL_STOP_IDS = getPlatformIds('ARN', 'PKV', 'STL', 'THL', 'AZC');
 
 // Richmond (RMD) — gateway to city for SE lines
 const INNER_CITY_STOP_IDS = new Set([
@@ -117,12 +120,29 @@ const INNER_CITY_STOP_IDS = new Set([
  * These lines run through Metro Tunnel, NOT City Loop.
  * Per ARCHITECTURE.md Section 12.2 and specs/CCDashDesignV15.md Section 8.2.
  */
-const METRO_TUNNEL_LINE_CODES = new Set([
+// v5.16.19 FIX-S2: exported for engine-plan destination correction in commutecompute.js
+export const METRO_TUNNEL_LINE_CODES = new Set([
   'PKM',  // Pakenham
   'CBE',  // Cranbourne
   'SUY',  // Sunbury
   'CGB',  // Craigieburn
   'UFD'   // Upfield
+]);
+
+// v5.17.2 U1: parallel set of human-readable line NAMES for the same metro_tunnel
+// class. Engine-plan paths emit `leg.lineName` (e.g. "Pakenham") without a routeId,
+// so the routeId-based METRO_TUNNEL_LINE_CODES check at gtfs-reachability::lineServesStop
+// returns null and the reachability filter silently passes through (the v5.17.1
+// deploy-verify "Frankston Line to Town Hall" + "Sandringham Line to Town Hall"
+// regressions). The lineNames set lets gtfs-reachability::lineNameServesStop
+// classify a leg by its rendered line name when routeId is null. The names are
+// the canonical Transport Vic public-facing labels — same source as the codes.
+export const METRO_TUNNEL_LINE_NAMES = new Set([
+  'Pakenham',
+  'Cranbourne',
+  'Sunbury',
+  'Craigieburn',
+  'Upfield',
 ]);
 
 function isCityLoopStop(stopId) {
@@ -270,13 +290,14 @@ function decodeGtfsRt(buffer) {
 // intermittently unreachable. Departure countdowns are recalculated dynamically
 // from cached feed's absolute timestamps on each request — times stay accurate.
 // On fetch failure, returns stale cached data (better than no data).
+// v5.15.2 CC1: TTL is a named constant in scripts/cc-constants.json::timingConstants.
+// Hardcoded literals in runtime code are blocked by the no-hardcoded-timing invariant.
 const feedCache = new Map();
-const FEED_CACHE_TTL_MS = 75000; // 75 seconds — balances freshness with API rate limits
 
 async function fetchGtfsRt(mode, feed, options = {}, state = 'VIC') {
   const cacheKey = `${state}-${mode}-${feed}`;
   const cached = feedCache.get(cacheKey);
-  if (cached && (Date.now() - cached.timestamp < FEED_CACHE_TTL_MS)) {
+  if (cached && (Date.now() - cached.timestamp < GTFS_RT_CACHE_TTL_MS)) {
     // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
     return cached.data;
   }
@@ -460,8 +481,8 @@ export async function getDepartures(stopId, routeType, options = {}) {
 
     // v5.9.2 (X2): Identity-first cascade reorganisation.
     // The old cascade ran coord-proximity (300 m fuzzy) before all-trips-scan,
-    // short-circuiting on 3+ results. That produced hits from parallel routes
-    // because coord-proximity returns ANY tram within 300 m regardless of route.
+    // short-circuiting on 3+ results. That produced Route 19 hits at stops
+    // served by Route 58 because coord-proximity returns ANY tram within 300 m.
     //
     // New order for trams:
     //   T1: exact stop-id match (processGtfsRtDepartures) — already above
@@ -636,6 +657,63 @@ export async function getDepartures(stopId, routeType, options = {}) {
         : 'stop-level'
     };
 
+    // v5.16.0 CC-FIX-13G — tram identity feed-gap diagnostic.
+    //
+    // When the persistent tram-identity stop is requested but the
+    // stop-id is NOT in the live feed window, surface a diagnostic
+    // block on the returned array. Surfaced upstream at
+    // `_liveDataDiag.legs[i]._tramIdentityFeedGap` (api/commutecompute.js)
+    // so deploy-verify Agent A can characterise the gap distribution
+    // over the rolling-capture window without inspecting the raw feed.
+    //
+    // Diagnostic only — no behaviour change. The cascade above already
+    // ran every fallback tier (alt-stop-id, all-trips-scan, coord-
+    // identity, route-level, coord-proximity, broad-fallback). This
+    // block fires when T1 found nothing AND the feed had real data —
+    // ie the persistent stop genuinely sits outside the feed's coverage
+    // window for this request. The actual gap-resolution engineering is
+    // deferred to v5.17.0 once enough rolling-capture data has
+    // accumulated to characterise the distribution.
+    //
+    // Trigger: routeType === 1 (tram) AND T1 exact-match count was
+    // zero AND the feed had at least one entity (so the gap is REAL,
+    // not a feed outage).
+    const isTramMode = routeType === 1 || routeType === '1';
+    if (isTramMode && t1ExactMatchCount === 0 && feedEntityCount > 0) {
+      // Wider scan: collect up to 50 distinct observed stop IDs across
+      // the full feed so the diagnostic shows the live coverage window.
+      // This is independent of `sampleIds` (capped at 10 above for the
+      // existing `_feedInfo.sampleStopIds` field).
+      const observedStopIds = new Set();
+      for (const entity of feed.entity) {
+        const stus = entity.tripUpdate?.stopTimeUpdate;
+        if (!stus) continue;
+        for (const stu of stus) {
+          if (stu.stopId) observedStopIds.add(String(stu.stopId));
+          if (observedStopIds.size >= 50) break;
+        }
+        if (observedStopIds.size >= 50) break;
+      }
+      // Confirm the queried stop genuinely is NOT present. If it IS
+      // present but T1 still failed, the regression is in the matcher,
+      // not a feed-coverage gap — emit no diagnostic so deploy-verify
+      // does not flag a false positive.
+      const queriedStopStr = String(stopId);
+      const observedArr = [...observedStopIds];
+      const stopIsPresent = observedArr.some(
+        sid => matchesStopId(sid, queriedStopStr)
+      );
+      if (!stopIsPresent) {
+        departures._tramIdentityFeedGap = {
+          persistentStopId: queriedStopStr,
+          observedStopIds: observedArr,
+          observedStopIdsTruncated: observedStopIds.size >= 50,
+          feedWindowMinutes: 120,
+          _gapDetectedAtMs: getNowMs()
+        };
+      }
+    }
+
     if (departures.length === 0) {
       // v5.9.1 (U9 / Section 1.1): diagnostic console.log removed
       // V13.6 FIX: Per Section 23.6 - return empty array, not mock data
@@ -798,10 +876,10 @@ function processRouteLevelDepartures(feed, stopId, routeNumber, routeType, lineC
       const finalStop = stus[stus.length - 1]?.stopId || '';
       // v5.9.0 (T4 + T10 / B4): Mode-specific destination ordering.
       //   Trains — line name is the semantically meaningful identifier
-      //            (the line code). Fall back to headsign.
+      //            ("Frankston", "Sandringham"). Fall back to headsign.
       //   Trams/buses — tripHeadsign carries the actual directional end
-      //                 (a suburb terminus name). Fall back to lineName.
-      // The old `lineName || headsign || ''` order produced a route number as
+      //                 ("Moreland", "Glen Iris"). Fall back to lineName.
+      // The old `lineName || headsign || ''` order produced "Route 6" as
       // the tram destination for every tram, hiding the real direction.
       // Applied to ALL states (VIC path first, other states fall through
       // since their lineName was already a headsign at line 728).
@@ -810,6 +888,17 @@ function processRouteLevelDepartures(feed, stopId, routeNumber, routeType, lineC
         ? (lineName || tripHeadsign || '')
         : (tripHeadsign || lineName || '');
 
+      // FIX-A2 (v5.17.0): trip-identity authoritative key. The GTFS-RT canonical
+      // join key is (trip_id, start_date, stop_sequence). When tripId is present
+      // it's the authoritative identity. Stamp _tripIdentitySource so downstream
+      // verification (SV11) can assert how the trip was matched.
+      const _tripId = tripUpdate.trip?.tripId || null;
+      const _startDate = tripUpdate.trip?.startDate || null;
+      const _stopSeq = pickedStu?.stopSequence ?? null;
+      const _tripIdentitySource = _tripId
+        ? 'trip_id-direct'
+        : (routeId ? 'route-direction-only' : 'unknown');
+
       departures.push({
         minutes: Math.max(0, minutes),
         departureTimeMs: depMs,
@@ -817,9 +906,21 @@ function processRouteLevelDepartures(feed, stopId, routeNumber, routeType, lineC
         lineName,
         routeNumber: extractedRoute || getRouteNumber(routeId) || null,
         routeId,
-        tripId: tripUpdate.trip?.tripId,
+        tripId: _tripId,
+        _startDate,
+        _stopSequence: _stopSeq,
+        _tripIdentitySource,
         finalStop,
-        isCitybound: false,
+        // v5.12.0: `isCitybound` is a train-direction field. Trams/buses do
+        // not have a citybound flag at the route-level heuristic tier, so
+        // emit the field only when running in train mode to stop the field
+        // leaking into tram/bus departures where it would read as a lie.
+        // FIX-5 (v5.16.16): also stamp isMetroTunnel so isLikelyCityLoopTrain()
+        // can correctly exclude Metro Tunnel trains from City Loop filtering.
+        ...(isTrainMode ? {
+          isCitybound: false,
+          isMetroTunnel: METRO_TUNNEL_LINE_CODES.has(routeId?.match(/-([A-Z]{3}):?$/)?.[1] || ''),
+        } : {}),
         delay: Math.round(delay / 60),
         isDelayed,
         isLive: true,
@@ -949,8 +1050,11 @@ function processAllTripsStopSearch(feed, stopId, routeType, state = 'VIC') {
           routeId,
           tripId: tripUpdate.trip?.tripId,
           finalStop: scanFinalStop,
-          passesCityLoop: scanPassesCityLoop,
-          isCitybound: scanIsCitybound,
+          // v5.13.1: `passesCityLoop` is also a train-direction field. The
+          // v5.13.0 fix gated `isCitybound` but left `passesCityLoop` ungated,
+          // continuing to leak the field onto tram/bus objects. Gate both on
+          // train mode, matching the pattern at line 826.
+          ...(scanIsTrainMode ? { isCitybound: scanIsCitybound, passesCityLoop: scanPassesCityLoop } : {}),
           isMetroTunnel: scanIsMetroTunnel,
           delay: Math.round(delay / 60),
           isDelayed,
@@ -1287,7 +1391,8 @@ export function processCoordIdentityMatch(feed, targetLat, targetLon, routeType 
       routeNumber: getRouteNumber(routeId) || null,
       routeId,
       tripId: tripUpdate.trip?.tripId,
-      isCitybound: false,
+      // v5.12.0: processCoordIdentityMatch is tram-only (gated on routeType
+      // !== 1 at entry), so `isCitybound` is never meaningful here. Omit it.
       delay: Math.round(delay / 60),
       isDelayed: delay > 60,
       isLive: true,
@@ -1463,7 +1568,7 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
           routeNumber: getRouteNumber(routeId) || null,
           routeId,
           tripId: tripUpdate.trip?.tripId,
-          isCitybound: false,
+          // v5.12.0: processCoordIdentityMatch is tram-only; see note above.
           delay: 0,
           isDelayed: false,
           isLive: true,
@@ -1570,7 +1675,8 @@ function processCoordinateProximitySearch(feed, stopId, routeType, state = 'VIC'
       routeNumber: getRouteNumber(routeId) || null,
       routeId,
       tripId: tripUpdate.trip?.tripId,
-      isCitybound: false,
+      // v5.12.0: processCoordinateProximitySearch is tram-only (gated on
+      // routeType !== 1 at entry), so `isCitybound` is never meaningful here.
       delay: Math.round(delay / 60),
       isDelayed: delay > 60,
       isLive: true,
@@ -1755,7 +1861,26 @@ function processGtfsRtDepartures(feed, stopId, routeType = 0, state = 'VIC') {
       // v5.8.1: Past departures (minutes <= 0) dropped at source — the main processor
       // writes raw `minutes` at line 1355 without defensive clamping, so negative values
       // were reaching data.raw.transit.trains and surfacing as "-1 min" in the UI.
-      if (minutes > 0 && minutes <= 120) {
+      //
+      // v5.17.11 FC (RC: founder live-screenshot review v5.17.10 deploy showed
+      // "JOURNEY UNAVAILABLE" at 2am because the GTFS-RT 120-min forward window
+      // had no entries for a 9am commute, AND late-night residual entries
+      // (e.g. 0:43am final train) were rejected as `minutes ≤ 0`. Founder
+      // directive "live data only" prohibits fake schedule synthesis, but
+      // permits surfacing whatever real GTFS-RT entries the feed provides):
+      //
+      // Tiered window: keep tier-1 (0 < minutes <= 120, catchable) as the
+      // primary; admit tier-2 (120 < minutes <= 480, extended forward 8 hours)
+      // and tier-3 (-30 <= minutes <= 0, recent past 30 min) as informational.
+      // Each entry carries `_feedTier: 1|2|3` so the cascade can prefer
+      // tier-1 and fall through to tier-2/3 only when needed. NO fake data
+      // — only real GTFS-RT entries the feed actually published.
+      // See DEVELOPMENT-RULES s28.24.
+      let _feedTier = 0;
+      if (minutes > 0 && minutes <= 120) _feedTier = 1;
+      else if (minutes > 120 && minutes <= 480) _feedTier = 2;
+      else if (minutes >= -30 && minutes <= 0) _feedTier = 3;
+      if (_feedTier > 0) {
         const isDelayed = delay > 60; // More than 1 minute delay
 
         // Determine destination and direction
@@ -1767,7 +1892,11 @@ function processGtfsRtDepartures(feed, stopId, routeType = 0, state = 'VIC') {
 
         // VIC-specific: City Loop and Metro Tunnel direction detection
         // Non-VIC: skip direction detection (not applicable outside Melbourne)
-        const isVIC = (state === 'VIC');
+        // v5.11.1: Also skip for non-train modes. Trams and buses never
+        // traverse the City Loop and have no Metro Tunnel line codes, so
+        // computing these flags for them produced misleading metadata.
+        const isTrainMode = routeType === 0 || routeType === '0';
+        const isVIC = (state === 'VIC') && isTrainMode;
         const isCitybound = isVIC ? isTrainCitybound(stops, userStopIndex) : false;
         const destination = isCitybound ? 'City' : (tripUpdate.trip?.tripHeadsign || lineName);
         const lineCode = routeId?.match(/-([A-Z]{3}):?$/)?.[1] || '';
@@ -1798,13 +1927,23 @@ function processGtfsRtDepartures(feed, stopId, routeType = 0, state = 'VIC') {
           routeId,
           tripId: tripUpdate.trip?.tripId,
           finalStop,
-          passesCityLoop,
-          isCitybound,
+          // v5.13.1: `isCitybound` and `passesCityLoop` are train-direction
+          // fields. The primary T1 tier was leaking them as `false` onto
+          // tram/bus objects, bypassing the fix applied at T1 route-level
+          // (line 826) and T2 lenient-scan (line 956). Gate on train mode
+          // to match those siblings.
+          ...(isTrainMode ? { isCitybound, passesCityLoop } : {}),
           isMetroTunnel,         // true = Metro Tunnel line, false = City Loop line
           delay: Math.round(delay / 60), // Convert to minutes
           isDelayed,
           isLive: true,
-          source: 'gtfs-rt'
+          source: 'gtfs-rt',
+          // v5.17.11 FC: tier annotation. 1=catchable forward (0-120 min,
+          // primary), 2=extended forward (120-480 min, sparse-hours fallback),
+          // 3=recent past (-30 to 0 min, informational only). Cascade
+          // downstream prefers tier-1; tier-2/3 entries are admissible
+          // only when tier-1 is empty. See DEVELOPMENT-RULES s28.24.
+          _feedTier
         });
       }
     }
@@ -1859,6 +1998,24 @@ export async function getDisruptions(routeType, options = {}) {
         }
       }
 
+      // v5.14.0 (BA): surface the GTFS-RT `active_period` array so the
+      // downstream disruption filter can drop alerts whose window does
+      // not include the current time (e.g. Mon–Wed night-works alerts
+      // showing on a Sunday PM trip). Each entry is a TimeRange with
+      // optional `start` and `end` in Unix seconds. An alert with no
+      // active_period is permissive — it remains applicable at all
+      // times (backward-compat with the pre-v5.14.0 filter).
+      const activePeriod = Array.isArray(alert?.activePeriod)
+        ? alert.activePeriod
+            .map(p => ({
+              start: typeof p?.start === 'number' ? p.start
+                   : (p?.start?.toNumber ? p.start.toNumber() : (p?.start?.low ?? null)),
+              end:   typeof p?.end === 'number' ? p.end
+                   : (p?.end?.toNumber ? p.end.toNumber() : (p?.end?.low ?? null))
+            }))
+            .filter(p => p.start != null || p.end != null)
+        : [];
+
       return {
         id: entity.id,
         title,
@@ -1867,8 +2024,12 @@ export async function getDisruptions(routeType, options = {}) {
         cause: alert?.cause,
         effect: alert?.effect,
         mode,  // V13.6: Include mode for route type filtering
-        affectedRoutes,  // V13.6: Specific routes affected
-        affectedStops,   // Specific stops affected (for stop-level filtering)
+        // v5.13.1: GTFS-RT `informedEntity` has one entry per stop-route
+        // combination, producing 20-50x routeId/stopId duplicates per alert.
+        // Dedupe at source so consumers and payload size aren't inflated.
+        affectedRoutes: [...new Set(affectedRoutes)],
+        affectedStops:  [...new Set(affectedStops)],
+        activePeriod,
         type: 'disruption'
       };
     });

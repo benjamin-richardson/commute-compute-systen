@@ -22,7 +22,8 @@ import {
   getGoogleApiKey,
   getStorageStatus,
   getSetupComplete,
-  setSetupComplete
+  setSetupComplete,
+  bumpPrefsEpoch
 } from '../src/data/kv-preferences.js';
 import { requireAuth, isFirstTimeSetup, setAdminCorsHeaders } from '../src/utils/auth-middleware.js';
 
@@ -124,6 +125,15 @@ export default async function handler(req, res) {
                            (!googleKey || results.google) &&
                            (!state || results.state) &&
                            (!preferences || results.preferences);
+
+      // v5.14.0 (AY): bump the preferences epoch on any successful save.
+      // This forces the warm-instance commute handler to rebuild its
+      // journey engine on the next request, even when only progressive
+      // per-field wizard edits have landed (walk pace, coffee toggle,
+      // arrival time). See DEVELOPMENT-RULES §28.8.
+      if (allSucceeded && (transitKey || googleKey || state || preferences)) {
+        try { await bumpPrefsEpoch(); } catch (_e) { /* non-fatal */ }
+      }
 
       return res.json({
         success: allSucceeded,

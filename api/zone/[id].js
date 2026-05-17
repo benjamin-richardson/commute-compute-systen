@@ -410,14 +410,14 @@ export default async function handler(req, res) {
         // This gives us working BMP format
         const firstSubzone = zone.subzones[0];
         if (ZONES[firstSubzone]) {
-          bmpBuffer = renderSingleZone(firstSubzone, dashboardData);
+          bmpBuffer = await renderSingleZone(firstSubzone, dashboardData);
         }
-        
+
         // If first subzone failed, try others
         if (!bmpBuffer) {
           for (const sz of zone.subzones) {
             if (ZONES[sz]) {
-              bmpBuffer = renderSingleZone(sz, dashboardData);
+              bmpBuffer = await renderSingleZone(sz, dashboardData);
               if (bmpBuffer) break;
             }
           }
@@ -433,7 +433,7 @@ export default async function handler(req, res) {
       }
     } else {
       // Single granular zone
-      bmpBuffer = renderSingleZone(id, dashboardData);
+      bmpBuffer = await renderSingleZone(id, dashboardData);
     }
     
     if (!bmpBuffer) {

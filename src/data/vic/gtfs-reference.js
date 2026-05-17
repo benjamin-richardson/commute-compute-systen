@@ -2,7 +2,7 @@
 /**
  * VIC GTFS Reference Data — Auto-generated from Transport Victoria Static GTFS
  *
- * Generated: 2026-03-02
+ * Generated: 2026-04-21
  * Source: Transport Victoria OpenData static GTFS feeds
  * Raw data: src/data/vic/gtfs/*.txt (CC BY 4.0)
  *
@@ -11887,3 +11887,29 @@ export const VIC_BUS_STOPS_WITH_COORDS = [
   { id: '8312', name: 'Eaglesons Rd/Clarendon-Lal Lal Rd', lat: -37.67541448, lon: 144.01250963 },
   { id: '8441', name: 'Eaglesons Rd/Clarendon-Lal Lal Rd', lat: -37.67556118, lon: 144.01225435 },
 ];
+
+/**
+ * VIC Tram Stop → Routes Reverse Index — 0 stops
+ *
+ * Derived from the full tram GTFS archive (routes.txt × trips.txt ×
+ * stop_times.txt) when present at src/data/vic/gtfs-full/tram/ at
+ * generate time. Emitted as {} when the extended input is absent —
+ * see generate-gtfs-reference.js::buildTramStopRoutes for the
+ * absence-tolerant loader and src/data/gtfs-static.js::
+ * getRoutesServingTramStop for the runtime consumer (which falls
+ * through to the KV observation accumulator when this map is empty
+ * or missing a stop).
+ *
+ * Key: numeric tram stop ID (string, matches the keys of VIC_TRAM_STOPS).
+ * Value: sorted, deduplicated array of route_short_name strings —
+ *   the stable public-facing route identifiers tram users see on
+ *   pole signage and in Transport Victoria publications.
+ *
+ * Used by the tram cascade (api/commutecompute.js) to enforce the
+ * route-serves-stop corridor invariant: a route is only a legal pick
+ * for a given alighting/boarding stop if its short-name appears in
+ * this list (or in the runtime observation accumulator, or is the
+ * sole engine-planned stamp).
+ */
+export const VIC_TRAM_STOP_ROUTES = {
+};

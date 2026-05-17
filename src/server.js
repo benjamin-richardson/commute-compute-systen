@@ -2202,7 +2202,7 @@ app.get('/api/zones', async (req, res) => {
       weather: data.weather,
       coffee: data.coffee
     };
-    const result = renderZones(dashData, forceAll);
+    const result = await renderZones(dashData, forceAll);
     const changed = result.zones.filter(z => z.changed).length;
     res.setHeader('X-Zones-Changed', changed.toString());
     res.json(result);

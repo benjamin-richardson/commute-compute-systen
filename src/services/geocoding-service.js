@@ -10,6 +10,20 @@
 import fetch from 'node-fetch';
 
 /**
+ * v5.13.0: Geocoder retry tunables. Named constants replace the previous
+ * hardcoded 1000 ms backoff + implicit single-retry inside the provider
+ * loop. Operators with slow-network provider targets can tune these via
+ * module import without touching call-site logic.
+ *
+ * GEOCODER_RETRY_BACKOFF_MS — delay between the first provider attempt
+ *   and its retry. 1000 ms matches the previous hardcoded value.
+ * GEOCODER_RETRY_ATTEMPTS — number of retry attempts per provider after
+ *   the initial call. 1 matches the previous implicit behaviour.
+ */
+export const GEOCODER_RETRY_BACKOFF_MS = 1000;
+export const GEOCODER_RETRY_ATTEMPTS = 1;
+
+/**
  * Geocoding Service with sequential fallback priority
  *
  * Priority Order:
@@ -107,12 +121,18 @@ class GeocodingService {
     ].filter(Boolean);
 
     for (const service of services) {
+      // AK.1 (v5.13.4): per-provider start time enables elapsedMs capture.
+      const providerStartedAt = Date.now();
       try {
         result = await service.fn();
 
         if (result && result.lat && result.lon) {
           result.source = service.name;
-          attempts.push({ service: service.name, success: true });
+          attempts.push({
+            service: service.name,
+            success: true,
+            elapsedMs: Date.now() - providerStartedAt
+          });
 
           // Log successful geocoding decision
           if (global.decisionLogger) {
@@ -124,21 +144,66 @@ class GeocodingService {
       } catch (error) {
         const isRateLimit = error.message?.includes('429') || error.message?.includes('rate');
         const isConfigError = error.message?.includes('not configured') || error.message?.includes('API key');
-        attempts.push({ service: service.name, success: false, error: error.message, rateLimited: isRateLimit });
-        // v5.9.0: Retry once with backoff for transient errors (timeouts, 5xx).
+        // AK.1 (v5.13.4): structured error capture. Replaces the prior
+        // `error: error.message` string with an object carrying
+        // {name, message, statusCode, rateLimited, elapsedMs} so the
+        // deploy-verify swarm can distinguish rate-limit (429) from
+        // config (missing key) from transport (timeout/5xx) failures
+        // without text-matching error messages. Provider fns may or
+        // may not populate statusCode; default to null when absent.
+        attempts.push({
+          service: service.name,
+          success: false,
+          error: {
+            name: error?.name || 'Error',
+            message: error?.message || String(error),
+            statusCode: error?.statusCode || error?.status || null,
+            rateLimited: Boolean(isRateLimit),
+            isConfigError: Boolean(isConfigError),
+            elapsedMs: Date.now() - providerStartedAt
+          },
+          rateLimited: isRateLimit
+        });
+        // Retry with backoff for transient errors (timeouts, 5xx).
         // Skip retry for config errors (missing keys) and rate limits.
+        // v5.13.0: retry count + backoff are now tunable via the
+        // GEOCODER_RETRY_ATTEMPTS and GEOCODER_RETRY_BACKOFF_MS module
+        // constants (defaults preserve prior single-retry / 1000 ms behaviour).
         if (!isConfigError && !isRateLimit) {
-          try {
-            await new Promise(r => setTimeout(r, 1000));
-            result = await service.fn();
-            if (result && result.lat && result.lon) {
-              result.source = service.name;
-              attempts.push({ service: service.name, success: true, retry: true });
-              break;
+          for (let attempt = 0; attempt < GEOCODER_RETRY_ATTEMPTS; attempt++) {
+            // AK.1: capture retry start time separately so elapsedMs reflects
+            // only the retry call, not cumulative time since providerStartedAt.
+            const retryStartedAt = Date.now();
+            try {
+              await new Promise(r => setTimeout(r, GEOCODER_RETRY_BACKOFF_MS));
+              result = await service.fn();
+              if (result && result.lat && result.lon) {
+                result.source = service.name;
+                attempts.push({
+                  service: service.name,
+                  success: true,
+                  retry: true,
+                  elapsedMs: Date.now() - retryStartedAt
+                });
+                break;
+              }
+            } catch (retryErr) {
+              attempts.push({
+                service: service.name,
+                success: false,
+                retry: true,
+                error: {
+                  name: retryErr?.name || 'Error',
+                  message: retryErr?.message || String(retryErr),
+                  statusCode: retryErr?.statusCode || retryErr?.status || null,
+                  rateLimited: Boolean(retryErr?.message?.includes('429') || retryErr?.message?.includes('rate')),
+                  isConfigError: false,
+                  elapsedMs: Date.now() - retryStartedAt
+                }
+              });
             }
-          } catch (retryErr) {
-            attempts.push({ service: service.name, success: false, error: retryErr.message, retry: true });
           }
+          if (result && result.lat && result.lon) break;
         }
       }
     }
@@ -148,8 +213,23 @@ class GeocodingService {
       if (global.decisionLogger) {
         global.decisionLogger.logGeocoding(address, 'FAILED', null, attempts);
       }
-      throw new Error(`All geocoding services failed for "${address}". Attempts: ${attempts.map(a => a.service).join(', ')}`);
+      // AK.2 (v5.13.4): attach attempts to the thrown error so the caller
+      // (see api/commutecompute.js homeCoordFreshness plumbing) can surface
+      // the structured per-provider breakdown via _liveDataDiag even when
+      // the whole cascade fails. Non-enumerable to keep JSON.stringify of
+      // the error object tidy if any other path serialises it.
+      const err = new Error(`All geocoding services failed for "${address}". Attempts: ${attempts.map(a => a.service).join(', ')}`);
+      try { Object.defineProperty(err, 'attempts', { value: attempts, enumerable: false }); } catch (_e) { err.attempts = attempts; }
+      throw err;
     }
+
+    // AK.2 (v5.13.4): stamp the structured attempts array onto the success
+    // result so the caller can thread it into _liveDataDiag. Uses an
+    // underscore-prefixed field name per the established diagnostic-namespace
+    // convention (see v5.13.1 underscore rule). Does not affect cached
+    // copies: the cache writes `result` at line ~175 below, which carries
+    // the field through — the cache hit path returns the same object.
+    result._geocoderAttempts = attempts;
 
     // Cache the result
     this.cache.set(cacheKey, {

@@ -1394,14 +1394,161 @@ export class CommuteCompute {
       (reliabilityPenalty * 0.15) +            // reliability
       (walkExceedPenalty * 5);                 // walking distance exceeded penalty
 
+    // v5.17.14 H1 — Mode-coverage supremacy at INITIAL DISCOVERY.
+    //
+    // RC: founder live-screenshot at 3:41pm AEST against v5.17.13 production
+    // showed the tram leg dropping mid-cycle — journey shape oscillating
+    // between 5-leg (walk|tram|walk|train|walk) and 3-leg (walk|train|walk).
+    // Pre-v5.17.14 the scorer had no mode-coverage term, so a faster
+    // train-direct (3-leg) could outscore a tram-train (5-leg) at INITIAL
+    // discovery even when both modes were user-preferred. The mode-preference-
+    // supremacy arm at api/commutecompute.js:9291-9425 only fires at lock
+    // READ-BACK, not at lock WRITE — so the first-request scorer pick
+    // (train-direct) gets locked BEFORE supremacy intervenes.
+    //
+    // Coverage is sacrosanct (feedback_mode_coverage_sacrosanct.md): when the
+    // user explicitly listed multiple preferred modes, the engine MUST
+    // honour that preference at discovery time, not just at read-back.
+    //
+    // Derivation: preferredModes = entries in `prefs.modePriority` with
+    // priority ≤ 2 (top tier — default VIC is {train:1, tram:1, vline:2,
+    // bus:3} → {train, tram, vline}). Generic-by-construction
+    // (feedback_no_hardcoded_modes.md): operates on whatever modes the user
+    // configured, no pattern-matching on specific names. When the
+    // preferred set has size ≤ 1, the bonus is zero (single-mode user
+    // shouldn't see multi-modal routes promoted artificially). When the
+    // preferred set has size ≥ 2, routes covering N matched modes get a
+    // -N * COVERAGE_BONUS_PER_MODE adjustment (lower = better in this
+    // scorer). 50pt-per-mode is large enough to dominate normal time/
+    // transfer differences (e.g. a 6-min slower 5-leg tram-train at 50pts
+    // bonus beats a faster 3-leg train-direct at 0pts).
+    //
+    // Speed remains a tiebreaker WITHIN the same coverage tier (per
+    // feedback_speed_is_tiebreaker_not_gate.md). When two routes match the
+    // same N preferred modes, the time/transfers/walking weights decide.
+    // See DEVELOPMENT-RULES s32.18-supersede.
+    const COVERAGE_BONUS_PER_MODE = 50;
+    let coverageAdjustment = 0;
+    let _coverageMatchedModes = [];
+    try {
+      const _prefs = this.getPrefs() || {};
+      const _modePriority = _prefs.modePriority || this.getDefaultModePriority() || {};
+      const _preferredModeSet = new Set(
+        Object.entries(_modePriority)
+          .filter(([_m, _p]) => Number.isFinite(_p) && _p <= 2)
+          .map(([m]) => m)
+      );
+      if (_preferredModeSet.size >= 2) {
+        const _routeTransitModes = new Set(
+          legs
+            .filter(l => l && typeof l.type === 'string' && !['walk', 'coffee'].includes(l.type))
+            .map(l => l.type)
+        );
+        _coverageMatchedModes = Array.from(_routeTransitModes).filter(t => _preferredModeSet.has(t));
+        coverageAdjustment = -1 * _coverageMatchedModes.length * COVERAGE_BONUS_PER_MODE;
+      }
+    } catch (_covErr) {
+      // Defensive: any prefs-read error leaves coverageAdjustment=0 so the
+      // pre-v5.17.14 score is preserved. Surface the error on the route for
+      // diagnostic continuity but do not throw.
+      coverageAdjustment = 0;
+      route._coverageScoreError = String(_covErr && _covErr.message ? _covErr.message : _covErr);
+    }
+
+    // v5.17.25 S1 — Honour explicit user `selectedRouteId` at natural-pick.
+    //
+    // RC: v5.17.24 cycle 1+2 deploy-verify (60 cumulative samples × 30s)
+    // measured 52/60 (87%) samples shipping a `walk-train-walk` 3-leg shape
+    // despite admin config `journey.selectedRouteId='tram-train'`. The user-
+    // preferred 5-leg `walk-tram-walk-train-walk` rendered only 8/60 (13%).
+    // Live cross-reference at 6:24pm confirmed Route 58 was leaving NOW from
+    // the user's stop while the engine still picked train-direct.
+    //
+    // Pre-v5.17.25, scoreRoute weighed time (0.40) + transfers + walking +
+    // reliability + H1 coverage bonus (-50pt/matched-mode), but did NOT read
+    // the user's explicit `selectedRouteId` field. H1's coverage bonus margin
+    // (~50pt) could be eroded on multi-leg shapes by walking-distance
+    // penalties + raw time differential, leaving train-direct to win on
+    // score even when the user explicitly chose tram-train.
+    //
+    // S1 layers a STRONG selectedRouteId pin (-1000pt) on top of H1 coverage.
+    // Generic by construction: operates on whatever `selectedRouteId` value
+    // the user configured ('train-direct', 'tram-direct', 'tram-train',
+    // 'bus-train', etc.); no hardcoded shapes per
+    // feedback_no_hardcoded_modes.md. Preserves H1 fallback: when
+    // selectedRouteId is null/absent or no candidate matches, this term is
+    // 0 and existing scoring applies unchanged.
+    //
+    // Why -1000? Within the +15 min viability cap (line 1546-1551) and
+    // realistic 25-vs-40 min totals, the score-component spread is bounded
+    // by ~30pts. -1000pt explicitly pins the user's chosen shape
+    // unconditionally when it's viable. The viability cap remains the safety
+    // — a route 30+ min slower than direct is filtered OUT before scoring,
+    // so we never honour selectedRouteId on a pathological detour.
+    //
+    // Surfaces `route._selectedRouteIdMatch: boolean` so deploy-verify can
+    // assert the bonus fired on every sample where the user's pref shape
+    // is in the candidate set. See DEVELOPMENT-RULES s32.18-supersede2.
+    const SELECTED_ROUTE_ID_BONUS = 1000;
+    let selectedRouteIdAdjustment = 0;
+    let _selectedRouteIdMatch = false;
+    try {
+      const _userSelectedRouteIdRaw = (this.getPrefs() || {}).selectedRouteId;
+      // v5.17.29 W9 — coffee-aware effective pref derivation.
+      // RC: v5.17.28 cycle 1 evidence — user has selectedRouteId='tram-train'
+      // + coffeeEnabled=true. The route generator emits BOTH 'tram-train'
+      // (no coffee) AND 'coffee-tram-train' (3 transit modes). S1's pin
+      // matched the literal string 'tram-train', awarding -1000pt to the
+      // no-coffee variant. T3 then promoted it to index 0. Result: user
+      // got 'tram-train' shape (no coffee leg) even with coffeeEnabled=true.
+      // Founder intent: when coffee is enabled, coffee MUST appear as a
+      // leg in the user's preferred shape (it's part of the configured
+      // morning routine), not silently dropped.
+      // W9 derivation: when coffeeEnabled=true AND user pref doesn't
+      // already start with 'coffee-', the EFFECTIVE pref is
+      // `coffee-${selectedRouteId}`. This pins the coffee-composed
+      // variant first; the no-coffee variant remains in the candidate
+      // set as a fallback (V8's pref-match logic accepts both).
+      // Generic by construction: works for any selectedRouteId. No-op
+      // when coffeeEnabled=false OR pref already coffee-prefixed.
+      // See DEVELOPMENT-RULES s49.W9.
+      const _coffeeEnabled = ((this.getPrefs() || {}).coffeeEnabled !== false)
+        && !!(this.getLocations()?.cafe);
+      const _userEffectivePref = (
+        _coffeeEnabled
+          && _userSelectedRouteIdRaw
+          && !_userSelectedRouteIdRaw.startsWith('coffee-')
+      )
+        ? `coffee-${_userSelectedRouteIdRaw}`
+        : _userSelectedRouteIdRaw;
+      if (_userEffectivePref && route.id === _userEffectivePref) {
+        selectedRouteIdAdjustment = -SELECTED_ROUTE_ID_BONUS;
+        _selectedRouteIdMatch = true;
+      }
+    } catch (_selErr) {
+      // Defensive: any prefs-read error leaves selectedRouteIdAdjustment=0
+      // so existing H1 + speed scoring applies unchanged.
+      selectedRouteIdAdjustment = 0;
+      route._selectedRouteIdScoreError = String(_selErr && _selErr.message ? _selErr.message : _selErr);
+    }
+    route._selectedRouteIdMatch = _selectedRouteIdMatch;
+    route._selectedRouteIdBonus = selectedRouteIdAdjustment;
+
+    const finalScore = score + coverageAdjustment + selectedRouteIdAdjustment;
+
     // Issue 2: Flag routes that exceed walking constraint
     const maxWalkLegMins = Math.max(0, ...legs.filter(l => l.type === 'walk').map(l => l.minutes || l.durationMinutes || 0));
     route.walkingConstraintExceeded = (maxWalkLegMins * walkingSpeed) > maxWalkDist;
 
     // Store score on route for debugging
-    route.score = Math.round(score * 100) / 100;
+    route.score = Math.round(finalScore * 100) / 100;
+    // v5.17.14 H1 diagnostic: surface coverage-bonus terms so deploy-verify
+    // can audit which routes received the bonus and why a particular
+    // ordering was chosen.
+    route._coverageMatchedModes = _coverageMatchedModes;
+    route._coverageBonus = coverageAdjustment;
 
-    return score;
+    return finalScore;
   }
 
   // ===========================================================================
@@ -1458,21 +1605,314 @@ export class CommuteCompute {
     // v5.9.0: Reject multi-modal routes that are slower than the fastest direct
     // route (with 3-min buffer for transfer convenience). A multi-modal journey
     // with a long transfer walk that doesn't save time is not a viable option.
+    //
+    // v5.17.14 H1 (multi-modal viability widening): when the user's preferred-
+    // mode set has size ≥ 2, the +3 min strict viability cap is widened to
+    // accommodate slower multi-modal routes that PROVIDE COVERAGE the direct
+    // route lacks. Per feedback_mode_coverage_sacrosanct.md coverage is
+    // sacrosanct — a multi-modal route covering 2 preferred modes is viable
+    // even when ~10 min slower than a single-mode direct, because the
+    // founder-vision principle is "live across all preferred modes". The
+    // wider cap is bounded (+15 min) so genuinely-pathological detours are
+    // still rejected. When the user has only 1 preferred mode, the cap stays
+    // at +3 min (unchanged behaviour).
+    const _prefsForViability = this.getPrefs() || {};
+    const _modePriorityForViability = _prefsForViability.modePriority || this.getDefaultModePriority() || {};
+    const _preferredModeSetForViability = new Set(
+      Object.entries(_modePriorityForViability)
+        .filter(([_m, _p]) => Number.isFinite(_p) && _p <= 2)
+        .map(([m]) => m)
+    );
+    const _viabilityCapMinutes = _preferredModeSetForViability.size >= 2 ? 15 : 3;
     const fastestDirectTime = directRoutes.reduce(
       (min, r) => r.totalMinutes < min ? r.totalMinutes : min, Infinity
     );
     const viableMultiModal = fastestDirectTime < Infinity
-      ? multiModalRoutes.filter(r => r.totalMinutes <= fastestDirectTime + 3)
+      ? multiModalRoutes.filter(r => r.totalMinutes <= fastestDirectTime + _viabilityCapMinutes)
       : multiModalRoutes;
     routes.push(...viableMultiModal);
     
     // v1.42: Sort by weighted score per Dev Rules Section 23.9.2
     // Weights: 40% time, 25% transfers, 20% walking, 15% reliability
     routes.sort((a, b) => this.scoreRoute(a) - this.scoreRoute(b));
-    
+
+    // v5.17.26 T3 — User-pref pre-filter swap (belt-and-braces with v5.17.25 S1).
+    //
+    // RC: v5.17.25 cycle 1 measured 4/4 wrote-fresh events writing
+    // train-direct despite S1's -1000pt scoreRoute pin. Hypothesis:
+    // downstream consumers (AQ post-enrichment escape, route-selection
+    // lock layer) may operate on a different sort or candidate-set view.
+    // T3 explicitly moves the user's selectedRouteId route to index[0]
+    // AFTER sort AND BEFORE the absolute-time-escape arm below, so any
+    // consumer reading routes[0] sees the user's chosen shape.
+    //
+    // Generic by construction: works for any selectedRouteId value
+    // ('tram-train', 'train-direct', 'bus-train', 'coffee-tram-train',
+    // etc.). No-op when prefs.selectedRouteId is null OR no candidate
+    // matches (preserves H1 + speed scoring unchanged).
+    //
+    // See DEVELOPMENT-RULES s32.18-supersede4.
+    try {
+      const _userSelectedRouteIdForSwapRaw = (this.getPrefs() || {}).selectedRouteId;
+      // v5.17.29 W9 — coffee-aware effective pref (mirror of S1 derivation).
+      // When coffeeEnabled=true AND pref doesn't start with 'coffee-',
+      // promote the coffee-composed variant to index 0 instead of the
+      // no-coffee variant. See S1 site (~line 1500) + DEVELOPMENT-RULES s49.W9.
+      const _coffeeEnabledForSwap = ((this.getPrefs() || {}).coffeeEnabled !== false)
+        && !!(this.getLocations()?.cafe);
+      const _userSelectedRouteIdForSwap = (
+        _coffeeEnabledForSwap
+          && _userSelectedRouteIdForSwapRaw
+          && !_userSelectedRouteIdForSwapRaw.startsWith('coffee-')
+      )
+        ? `coffee-${_userSelectedRouteIdForSwapRaw}`
+        : _userSelectedRouteIdForSwapRaw;
+      if (_userSelectedRouteIdForSwap) {
+        const _prefIdx = routes.findIndex(r => r && r.id === _userSelectedRouteIdForSwap);
+        if (_prefIdx > 0) {
+          const [_userRoute] = routes.splice(_prefIdx, 1);
+          routes.unshift(_userRoute);
+          this._lastUserPrefSwap = {
+            from: _prefIdx,
+            to: 0,
+            routeId: _userSelectedRouteIdForSwap,
+            rawPrefId: _userSelectedRouteIdForSwapRaw,
+            coffeeAwareEffective: _userSelectedRouteIdForSwap !== _userSelectedRouteIdForSwapRaw,
+            applied: true,
+          };
+        } else if (_prefIdx === 0) {
+          this._lastUserPrefSwap = {
+            from: 0, to: 0, routeId: _userSelectedRouteIdForSwap,
+            rawPrefId: _userSelectedRouteIdForSwapRaw,
+            coffeeAwareEffective: _userSelectedRouteIdForSwap !== _userSelectedRouteIdForSwapRaw,
+            applied: false, reason: 'already-at-index-0',
+          };
+        } else {
+          // W9: coffee-composed pref not found. Try the raw (no-coffee) pref
+          // as a fallback before declaring no-match — gracefully degrades
+          // when the engine's route generator can't compose coffee with
+          // this user's modes (e.g. user pref 'bus-train' but no
+          // 'coffee-bus-train' template).
+          let _fallbackIdx = -1;
+          if (_userSelectedRouteIdForSwap !== _userSelectedRouteIdForSwapRaw) {
+            _fallbackIdx = routes.findIndex(r => r && r.id === _userSelectedRouteIdForSwapRaw);
+          }
+          if (_fallbackIdx > 0) {
+            const [_fallbackRoute] = routes.splice(_fallbackIdx, 1);
+            routes.unshift(_fallbackRoute);
+            this._lastUserPrefSwap = {
+              from: _fallbackIdx,
+              to: 0,
+              routeId: _userSelectedRouteIdForSwapRaw,
+              rawPrefId: _userSelectedRouteIdForSwapRaw,
+              applied: true,
+              coffeeAwareEffective: false,
+              _w9CoffeeEffectivePrefUnavailable: true,
+              reason: 'fell-back-to-raw-pref-no-coffee-template-available',
+            };
+          } else if (_fallbackIdx === 0) {
+            this._lastUserPrefSwap = {
+              from: 0, to: 0, routeId: _userSelectedRouteIdForSwapRaw,
+              rawPrefId: _userSelectedRouteIdForSwapRaw,
+              applied: false,
+              coffeeAwareEffective: false,
+              _w9CoffeeEffectivePrefUnavailable: true,
+              reason: 'fell-back-to-raw-pref-already-at-index-0',
+            };
+          } else {
+            this._lastUserPrefSwap = {
+              applied: false, reason: 'no-candidate-matches-pref',
+              userSelectedRouteId: _userSelectedRouteIdForSwap,
+              rawPrefId: _userSelectedRouteIdForSwapRaw,
+              availableRouteIds: routes.map(r => r?.id).filter(Boolean),
+            };
+          }
+        }
+      } else {
+        this._lastUserPrefSwap = null;
+      }
+    } catch (_swapErr) {
+      this._lastUserPrefSwap = {
+        applied: false, reason: 'swap-error',
+        error: String(_swapErr && _swapErr.message ? _swapErr.message : _swapErr),
+      };
+    }
+
+    // v5.17.27 V8 — SKELETON LOCK (apex architectural fix).
+    //
+    // RC: founder directive (this turn, verbatim): "i want my preferred
+    // journey legs + modes to be locked in as primary during setup and
+    // only changed if there is a cancellation. this is a full rebuild
+    // of how legs and cascade are formed, however the skeleton and crux
+    // of core legs as identified by cc and set by the user are to be
+    // interdependant and also have their live departures taken from
+    // the live gtfs feeds."
+    //
+    // V8 filters the candidate set to ONLY routes matching the user's
+    // explicit `selectedRouteId` (and its coffee variant when
+    // coffeeEnabled). All other candidates are dropped. This makes the
+    // user's preferred shape the SKELETON of the journey — every
+    // subsequent layer (lock-eval, AQ post-enrichment escape, scoreRoute
+    // tiebreaker, R1 hysteresis arms) operates on a single-candidate
+    // set, so the user's chosen shape always wins.
+    //
+    // Cancellation fallback: when allTransitCancelled fires downstream,
+    // the existing PLAN B path serves AltTransit (V8 doesn't reach that
+    // site).
+    //
+    // GTFS-RT scoping (founder directive #3 this turn): with only the
+    // skeleton route surviving, GTFS-RT enrichment in buildJourneyLegs
+    // naturally scopes to ONLY the locked-in legs' stop IDs.
+    //
+    // Inter-leg cascade timing: leg N+1 depart anchored to leg N arrive
+    // (preserves v5.17.22 R3+R4 walk-transit catchability buffer).
+    //
+    // Generic by construction: works for any selectedRouteId value
+    // (`'tram-train'`, `'train-direct'`, `'bus-train'`, `'coffee-tram-
+    // train'`, `'coffee-bus-train'`, etc.). No-op when selectedRouteId
+    // is null/absent (preserves no-pref users — legacy candidate
+    // discovery + scoreRoute + lock layers operate unchanged).
+    //
+    // No-pref-match fallback: when the user's selectedRouteId has no
+    // matching candidate in the discovered set (e.g., no tram-train
+    // route generated due to feed sparsity), V8 emits a diagnostic and
+    // falls through to the legacy multi-candidate path so the user
+    // still sees a journey rather than no result.
+    //
+    // See DEVELOPMENT-RULES s32.18-supersede5.
+    try {
+      const _v8Prefs = this.getPrefs() || {};
+      const _v8UserSelectedRouteId = _v8Prefs.selectedRouteId;
+      if (_v8UserSelectedRouteId && Array.isArray(routes) && routes.length > 0) {
+        const _v8CoffeeEnabled = (_v8Prefs.coffeeEnabled !== false)
+          && !!(this.getLocations()?.cafe);
+        const _v8IsPrefMatch = (routeId) => {
+          if (!routeId) return false;
+          // Canonical match (preserved from v5.17.27 V8)
+          if (routeId === _v8UserSelectedRouteId) return true;
+          if (_v8CoffeeEnabled && routeId === `coffee-${_v8UserSelectedRouteId}`) return true;
+          if (_v8CoffeeEnabled && _v8UserSelectedRouteId === `coffee-${routeId}`) return true;
+          // v5.17.30 W13 — functional-prefix match for findMultiModalRoutes
+          // and findDirectRoutes IDs. Engine emits IDs like
+          // 'multi-tram-train-south-yarra-1071' (multi-modal) and
+          // 'direct-train-main-2172' (direct). Without this, V8.active=false
+          // 60/60 samples per v5.17.29 cycle 2 deploy-verify.
+          // _modes parsed dynamically from user pref shape — generic for
+          // any selectedRouteId (tram-train, bus-train, train-direct, etc.).
+          const _modes = _v8UserSelectedRouteId.replace(/-direct$/, '').split('-');
+          if (_modes.length > 1) {
+            const _multiPrefix = `multi-${_modes.join('-')}-`;
+            if (routeId.startsWith(_multiPrefix)) return true;
+            if (_v8CoffeeEnabled) {
+              const _multiCoffeePrefix = `multi-coffee-${_modes.join('-')}-`;
+              if (routeId.startsWith(_multiCoffeePrefix)) return true;
+            }
+          }
+          if (_modes.length === 1) {
+            const _directPrefix = `direct-${_modes[0]}-`;
+            if (routeId.startsWith(_directPrefix)) return true;
+          }
+          return false;
+        };
+        const _v8MatchingRoutes = routes.filter(r => r && _v8IsPrefMatch(r.id));
+        if (_v8MatchingRoutes.length > 0) {
+          // Skeleton locked: replace candidate set with matching subset only.
+          // Order preserved (S1 + T3 already promoted user pref to index 0).
+          const _v8DroppedRouteIds = routes
+            .filter(r => r && !_v8IsPrefMatch(r.id))
+            .map(r => r.id);
+          routes.length = 0;
+          routes.push(..._v8MatchingRoutes);
+          this._lastSkeletonLock = {
+            active: true,
+            source: 'kvPrefs.selectedRouteId',
+            userSelectedRouteId: _v8UserSelectedRouteId,
+            coffeeEnabled: _v8CoffeeEnabled,
+            survivingRouteIds: _v8MatchingRoutes.map(r => r.id),
+            droppedRouteIds: _v8DroppedRouteIds,
+            droppedCount: _v8DroppedRouteIds.length,
+          };
+        } else {
+          // Pref shape not in candidate set — no-op (preserves journey availability).
+          this._lastSkeletonLock = {
+            active: false,
+            source: 'kvPrefs.selectedRouteId',
+            userSelectedRouteId: _v8UserSelectedRouteId,
+            coffeeEnabled: _v8CoffeeEnabled,
+            reason: 'no-candidate-matches-pref',
+            availableRouteIds: routes.map(r => r?.id).filter(Boolean),
+          };
+        }
+      } else {
+        this._lastSkeletonLock = null;  // user has no pref or no candidates
+      }
+    } catch (_v8Err) {
+      this._lastSkeletonLock = {
+        active: false,
+        reason: 'skeleton-lock-error',
+        error: String(_v8Err && _v8Err.message ? _v8Err.message : _v8Err),
+      };
+    }
+
+    // AI (v5.13.4): Absolute-time escape hatch. If the scored winner is
+    // materially slower than the fastest viable route (ratio > 1.5×), promote
+    // the fastest route. Narrow safety net for pathological cases where
+    // transfer-count or walk-distance weights overwhelm the time weight and
+    // rank a much slower route first — e.g. a 55-min option over a 19-min
+    // alternative. Normal scoring is unchanged for tight ratios (25 vs 20 =
+    // 1.25× does not trigger; 30 vs 20 = 1.5× does not trigger on strict >).
+    // Diagnostic is surfaced on _lastRouteSelectionOverride and propagated
+    // into _liveDataDiag.routeSelectionOverride at the engine-output boundary.
+    if (routes.length >= 2) {
+      const winner = routes[0];
+      const fastest = routes.slice().sort((a, b) => a.totalMinutes - b.totalMinutes)[0];
+      // v5.17.14 H1 (escape-arm coverage guard): the absolute-time-escape
+      // could otherwise undo the H1 coverage bonus by promoting a faster
+      // single-mode route over a slower multi-mode-coverage route. Per
+      // feedback_mode_coverage_sacrosanct.md coverage is sacrosanct and
+      // speed is only a tiebreaker WITHIN the same coverage tier. Therefore
+      // the escape arm now ALSO checks that promotion would not REDUCE
+      // coverage. If the fastest route covers fewer preferred modes than
+      // the scored winner, the escape is suppressed and the winner stands.
+      const _winnerCoverage = Array.isArray(winner._coverageMatchedModes)
+        ? winner._coverageMatchedModes.length : 0;
+      const _fastestCoverage = Array.isArray(fastest._coverageMatchedModes)
+        ? fastest._coverageMatchedModes.length : 0;
+      const _escapeWouldReduceCoverage = _fastestCoverage < _winnerCoverage;
+      if (fastest !== winner
+          && winner.totalMinutes > fastest.totalMinutes * 1.5
+          && !_escapeWouldReduceCoverage) {
+        const rest = routes.filter(r => r !== fastest);
+        routes.length = 0;
+        routes.push(fastest, ...rest);
+        this._lastRouteSelectionOverride = {
+          reason: 'absolute-time-escape',
+          promotedTotalMinutes: fastest.totalMinutes,
+          demotedTotalMinutes: winner.totalMinutes,
+          ratio: winner.totalMinutes / fastest.totalMinutes
+        };
+      } else if (fastest !== winner
+          && winner.totalMinutes > fastest.totalMinutes * 1.5
+          && _escapeWouldReduceCoverage) {
+        // v5.17.14 H1 diagnostic: escape suppressed for coverage. Surface
+        // so deploy-verify can prove the coverage-guard arm fired.
+        this._lastRouteSelectionOverride = {
+          reason: 'absolute-time-escape-suppressed-coverage-guard',
+          winnerTotalMinutes: winner.totalMinutes,
+          fastestTotalMinutes: fastest.totalMinutes,
+          winnerCoverage: _winnerCoverage,
+          fastestCoverage: _fastestCoverage
+        };
+      } else {
+        this._lastRouteSelectionOverride = null;
+      }
+    } else {
+      this._lastRouteSelectionOverride = null;
+    }
+
     // Keep top 5 unique routes
     this.discoveredRoutes = routes.slice(0, 5);
-    
+
     return this.discoveredRoutes;
   }
 
@@ -1492,71 +1932,100 @@ export class CommuteCompute {
   }
 
   /**
-   * Find direct routes (single transit mode)
+   * Find direct routes (single transit mode).
+   *
+   * v5.16.1 CC-FIX-13Pd-2: per-mode iteration over unique route_numbers.
+   * Pre-v5.16.1, only the closest stop per mode was considered, silently
+   * dropping multi-route candidates (e.g. two tram routes serving the
+   * home area). The new logic picks the closest stop for EACH unique
+   * route_number and emits a route variant per candidate so the
+   * top-level scorer can rank multi-route options.
    */
   findDirectRoutes(homeStops, workStops, locations, includeCoffee) {
     const routes = [];
     const homeByType = this.groupByRouteType(homeStops);
     const workByType = this.groupByRouteType(workStops);
-    
+
     for (const [routeType, homeTypeStops] of Object.entries(homeByType)) {
       if (!workByType[routeType]) continue;
-      
-      const homeStop = homeTypeStops[0];
-      const workStop = workByType[routeType][0];
-      
-      const modeName = this.getTransitModeName(parseInt(routeType));
-      const walkToStop = Math.ceil(homeStop.distance / 80);
-      const transitTime = this.estimateTransitTime(homeStop, workStop);
-      const walkFromStop = Math.ceil(workStop.distance / 80);
-      
-      const legs = [];
-      let totalMinutes = 0;
-      
-      if (includeCoffee) {
-        // Extract cafe name from location data (v1.18 fix)
-        const cafeName = locations.cafe?.name || 
-                        locations.cafe?.formattedAddress?.split(',')[0] ||
-                        locations.cafe?.address?.split(',')[0] ||
-                        'Cafe';
-        legs.push({ type: 'walk', to: 'cafe', from: 'home', minutes: 3, cafeName });
-        legs.push({ type: 'coffee', location: cafeName, cafeName, minutes: 4 });
-        legs.push({ type: 'walk', to: `${modeName} stop`, minutes: walkToStop, stopName: homeStop.name });
-        totalMinutes += 7 + walkToStop;
-      } else {
-        legs.push({ type: 'walk', to: `${modeName} stop`, minutes: walkToStop });
-        totalMinutes += walkToStop;
-      }
-      
-      legs.push({
-        type: modeName.toLowerCase(),
-        routeNumber: homeStop.route_number || '',
-        origin: { name: homeStop.name, lat: homeStop.lat, lon: homeStop.lon },
-        destination: { name: workStop.name, lat: workStop.lat, lon: workStop.lon },
-        minutes: transitTime
-      });
-      totalMinutes += transitTime;
-      
-      // v1.19: Include work name for display
-      const workName = locations?.work?.name ||
-                      locations?.work?.address?.split(',')[0]?.trim() ||
-                      'Office';
-      // v5.8.1: Suppress the redundant walk-to-work leg when the transit
-      // terminus IS the workplace (see isSameLocation() at top of file).
-      const walkFromStopFinal = isSameLocation(workStop?.name, workName) ? 0 : walkFromStop;
-      legs.push({ type: 'walk', to: 'work', minutes: walkFromStopFinal, workName });
-      totalMinutes += walkFromStopFinal;
 
-      routes.push({
-        id: `direct-${modeName.toLowerCase()}-${homeStop.route_number || 'main'}`,
-        name: `${modeName}${homeStop.route_number ? ' ' + homeStop.route_number : ''} Direct`,
-        description: includeCoffee ? `Home → Coffee → ${modeName} → Work` : `Home → ${modeName} → Work`,
-        type: 'direct',
-        totalMinutes,
-        legs
-      });
+      const modeName = this.getTransitModeName(parseInt(routeType));
+
+      // CC-FIX-13Pd-2: pick the closest home stop per unique route_number.
+      // Stops without a route_number are still considered under a single
+      // pseudo-key so single-mode users without route data still get a route.
+      const homeByRoute = new Map();
+      for (const stop of homeTypeStops) {
+        const key = String(stop.route_number || '__no_route__');
+        if (!homeByRoute.has(key)) homeByRoute.set(key, stop);
+      }
+      // Cap at 3 candidates per mode to bound combinatorics; ranking
+      // happens downstream so order here is informational only.
+      const homeCandidates = Array.from(homeByRoute.values()).slice(0, 3);
+
+      // CC-FIX-13Pd-2: also consider top-2 work stops per mode so a
+      // user with multiple suitable alighting stops sees both as
+      // candidates (the better one wins via the route scorer).
+      const workCandidates = (workByType[routeType] || []).slice(0, 2);
+
+      for (const homeStop of homeCandidates) {
+        for (const workStop of workCandidates) {
+          const walkToStop = Math.ceil(homeStop.distance / 80);
+          const transitTime = this.estimateTransitTime(homeStop, workStop);
+          const walkFromStop = Math.ceil(workStop.distance / 80);
+
+          const legs = [];
+          let totalMinutes = 0;
+
+          if (includeCoffee) {
+            // Extract cafe name from location data (v1.18 fix)
+            const cafeName = locations.cafe?.name ||
+                            locations.cafe?.formattedAddress?.split(',')[0] ||
+                            locations.cafe?.address?.split(',')[0] ||
+                            'Cafe';
+            legs.push({ type: 'walk', to: 'cafe', from: 'home', minutes: 3, cafeName });
+            legs.push({ type: 'coffee', location: cafeName, cafeName, minutes: 4 });
+            legs.push({ type: 'walk', to: `${modeName} stop`, minutes: walkToStop, stopName: homeStop.name });
+            totalMinutes += 7 + walkToStop;
+          } else {
+            legs.push({ type: 'walk', to: `${modeName} stop`, minutes: walkToStop });
+            totalMinutes += walkToStop;
+          }
+
+          legs.push({
+            type: modeName.toLowerCase(),
+            routeNumber: homeStop.route_number || '',
+            origin: { name: homeStop.name, lat: homeStop.lat, lon: homeStop.lon },
+            destination: { name: workStop.name, lat: workStop.lat, lon: workStop.lon },
+            minutes: transitTime
+          });
+          totalMinutes += transitTime;
+
+          // v1.19: Include work name for display
+          const workName = locations?.work?.name ||
+                          locations?.work?.address?.split(',')[0]?.trim() ||
+                          'Office';
+          // v5.8.1: Suppress the redundant walk-to-work leg when the transit
+          // terminus IS the workplace (see isSameLocation() at top of file).
+          const walkFromStopFinal = isSameLocation(workStop?.name, workName) ? 0 : walkFromStop;
+          legs.push({ type: 'walk', to: 'work', minutes: walkFromStopFinal, workName });
+          totalMinutes += walkFromStopFinal;
+
+          // CC-FIX-13Pd-2: include workStop identity in route ID so
+          // multi-stop variants for the same route_number are unique.
+          const workSuffix = workStop.id ? `-${String(workStop.id).slice(0, 8)}` : '';
+          routes.push({
+            id: `direct-${modeName.toLowerCase()}-${homeStop.route_number || 'main'}${workSuffix}`,
+            name: `${modeName}${homeStop.route_number ? ' ' + homeStop.route_number : ''} Direct`,
+            description: includeCoffee ? `Home → Coffee → ${modeName} → Work` : `Home → ${modeName} → Work`,
+            type: 'direct',
+            totalMinutes,
+            legs
+          });
+        }
+      }
     }
-    
+
     return routes;
   }
 
@@ -1648,103 +2117,115 @@ export class CommuteCompute {
         homeTram = homeTrams[0];
       }
 
-      const workTrain = workTrains[0];
+      // CC-FIX-13Pd-2: iterate over multi-line work-train candidates so a
+      // user with multiple suitable alighting stations on different lines
+      // sees each as a distinct route variant. Pre-v5.16.1 this was
+      // `const workTrain = workTrains[0]` — a silent multi-line drop.
+      // Cap at 3 to bound combinatorics.
+      const workTrainCandidates = workTrains.slice(0, 3);
 
-      // Resolve work station name: coordinate-based (PRIMARY) → nearbyStops → GTFS lookup → suburb-derived → raw stop name
-      const workCoords = locations?.work;
-      const workStopsByCoord = (workCoords?.lat && workCoords?.lon)
-        ? findNearestStops(workCoords.lat, workCoords.lon)
-        : {};
-      const workDetected = detectStopIdsFromAddress(locations?.work?.address);
-      const workArea = locations?.work?.suburb ||
-                      locations?.work?.address?.split(',')[1]?.trim() || null;
-      // v5.8.2 (N2-guard): prefer the real workTrain.name over a suburb-derived
-      // fabrication. Previously `${workArea} Station` was chosen whenever
-      // `workArea` was truthy, which produced placeholder names like
-      // "Craigieburn VIC 3064 Station" instead of the actual station name.
-      const resolvedWorkStation = workStopsByCoord.train?.name ||
-                                 locations?.work?.nearbyStops?.train?.name ||
-                                 getStopNameById(workDetected?.trainStopId) ||
-                                 workTrain?.name ||
-                                 null;
+      for (const workTrain of workTrainCandidates) {
+        // Resolve work station name: coordinate-based (PRIMARY) → nearbyStops → GTFS lookup → suburb-derived → raw stop name
+        const workCoords = locations?.work;
+        const workStopsByCoord = (workCoords?.lat && workCoords?.lon)
+          ? findNearestStops(workCoords.lat, workCoords.lon)
+          : {};
+        const workDetected = detectStopIdsFromAddress(locations?.work?.address);
+        const workArea = locations?.work?.suburb ||
+                        locations?.work?.address?.split(',')[1]?.trim() || null;
+        // v5.8.2 (N2-guard): prefer the real workTrain.name over a suburb-derived
+        // fabrication. Previously `${workArea} Station` was chosen whenever
+        // `workArea` was truthy, which produced placeholder names like
+        // "Craigieburn VIC 3064 Station" instead of the actual station name.
+        const resolvedWorkStation = workStopsByCoord.train?.name ||
+                                   locations?.work?.nearbyStops?.train?.name ||
+                                   getStopNameById(workDetected?.trainStopId) ||
+                                   workTrain?.name ||
+                                   null;
 
-      const walkToCafe = includeCoffee ? 3 : 0;
-      const coffeeTime = includeCoffee ? 4 : 0;
-      const walkToTram = includeCoffee ? 2 : Math.ceil(homeTram.distance / 80);
-      const tramTime = this.estimateTransitTime(homeTram, nearbyTrams[0]);
-      // v5.9.0: Scale walk transfer time from actual haversine distance between
-      // the tram alighting stop and the train station. The previous hardcoded
-      // 2-min value underestimated transfers that span 300m+ (the interchange
-      // threshold). Walking speed 80m/min per DEVELOPMENT-RULES §23.13.
-      // TRANSFER_WALK_MULTIPLIER accounts for stairs, barriers, crossings.
-      const tramToTrainDist = nearbyTrams[0]
-        ? this.haversineDistance(nearbyTrams[0].lat, nearbyTrams[0].lon, trainStation.lat, trainStation.lon)
-        : (homeTram.lat && trainStation.lat
-            ? this.haversineDistance(homeTram.lat, homeTram.lon, trainStation.lat, trainStation.lon)
-            : 160);
-      const walkToTrain = Math.max(2, Math.ceil((tramToTrainDist * TRANSFER_WALK_MULTIPLIER) / 80));
-      const trainTime = this.estimateTransitTime(trainStation, workTrain);
-      const walkToWork = Math.ceil(workTrain.distance / 80);
+        const walkToCafe = includeCoffee ? 3 : 0;
+        const coffeeTime = includeCoffee ? 4 : 0;
+        const walkToTram = includeCoffee ? 2 : Math.ceil(homeTram.distance / 80);
+        const tramTime = this.estimateTransitTime(homeTram, nearbyTrams[0]);
+        // v5.9.0: Scale walk transfer time from actual haversine distance between
+        // the tram alighting stop and the train station. The previous hardcoded
+        // 2-min value underestimated transfers that span 300m+ (the interchange
+        // threshold). Walking speed 80m/min per DEVELOPMENT-RULES §23.13.
+        // TRANSFER_WALK_MULTIPLIER accounts for stairs, barriers, crossings.
+        const tramToTrainDist = nearbyTrams[0]
+          ? this.haversineDistance(nearbyTrams[0].lat, nearbyTrams[0].lon, trainStation.lat, trainStation.lon)
+          : (homeTram.lat && trainStation.lat
+              ? this.haversineDistance(homeTram.lat, homeTram.lon, trainStation.lat, trainStation.lon)
+              : 160);
+        const walkToTrain = Math.max(2, Math.ceil((tramToTrainDist * TRANSFER_WALK_MULTIPLIER) / 80));
+        const trainTime = this.estimateTransitTime(trainStation, workTrain);
+        const walkToWork = Math.ceil(workTrain.distance / 80);
 
-      // v5.8.1: Compute workName early so the walk-to-work leg can be suppressed
-      // before totalMinutes is summed. When the train terminus IS the workplace,
-      // walkToWorkFinal collapses to 0 minutes (see isSameLocation at top of file).
-      const workName = locations?.work?.name ||
-                      locations?.work?.address?.split(',')[0]?.trim() ||
-                      'Office';
-      const walkToWorkFinal = isSameLocation(resolvedWorkStation, workName) ? 0 : walkToWork;
+        // v5.8.1: Compute workName early so the walk-to-work leg can be suppressed
+        // before totalMinutes is summed. When the train terminus IS the workplace,
+        // walkToWorkFinal collapses to 0 minutes (see isSameLocation at top of file).
+        const workName = locations?.work?.name ||
+                        locations?.work?.address?.split(',')[0]?.trim() ||
+                        'Office';
+        const walkToWorkFinal = isSameLocation(resolvedWorkStation, workName) ? 0 : walkToWork;
 
-      const totalMinutes = walkToCafe + coffeeTime + walkToTram + tramTime + walkToTrain + trainTime + walkToWorkFinal;
+        const totalMinutes = walkToCafe + coffeeTime + walkToTram + tramTime + walkToTrain + trainTime + walkToWorkFinal;
 
-      if (totalMinutes > 45) continue;
-      
-      const legs = [];
-      // Extract cafe name (v1.18 fix)
-      const cafeName = locations.cafe?.name || 
-                      locations.cafe?.formattedAddress?.split(',')[0] ||
-                      locations.cafe?.address?.split(',')[0] ||
-                      'Cafe';
-      
-      if (includeCoffee) {
-        legs.push({ type: 'walk', to: 'cafe', minutes: walkToCafe, cafeName });
-        legs.push({ type: 'coffee', location: cafeName, cafeName, minutes: coffeeTime });
-        legs.push({ type: 'walk', to: 'tram stop', minutes: walkToTram, stopName: homeTram.name });
-      } else {
-        legs.push({ type: 'walk', to: 'tram stop', minutes: walkToTram, stopName: homeTram.name });
+        if (totalMinutes > 45) continue;
+
+        const legs = [];
+        // Extract cafe name (v1.18 fix)
+        const cafeName = locations.cafe?.name ||
+                        locations.cafe?.formattedAddress?.split(',')[0] ||
+                        locations.cafe?.address?.split(',')[0] ||
+                        'Cafe';
+
+        if (includeCoffee) {
+          legs.push({ type: 'walk', to: 'cafe', minutes: walkToCafe, cafeName });
+          legs.push({ type: 'coffee', location: cafeName, cafeName, minutes: coffeeTime });
+          legs.push({ type: 'walk', to: 'tram stop', minutes: walkToTram, stopName: homeTram.name });
+        } else {
+          legs.push({ type: 'walk', to: 'tram stop', minutes: walkToTram, stopName: homeTram.name });
+        }
+
+        legs.push({
+          type: 'tram',
+          routeNumber: homeTram.route_number || '',
+          origin: { name: homeTram.name },
+          destination: { name: trainStation.name },
+          originStop: homeTram.name,
+          minutes: tramTime
+        });
+        legs.push({ type: 'walk', to: 'train platform', minutes: walkToTrain, stationName: trainStation.name });
+        legs.push({
+          type: 'train',
+          routeNumber: workTrain.route_number || '',
+          lineName: workTrain.line_name || workTrain.route_name || '',
+          origin: { name: trainStation.name },
+          destination: { name: resolvedWorkStation },
+          originStation: trainStation.name,
+          minutes: trainTime
+        });
+        // v5.8.1: workName and walkToWorkFinal computed above so totalMinutes is accurate.
+        legs.push({ type: 'walk', to: 'work', minutes: walkToWorkFinal, workName });
+
+        // CC-FIX-13Pd-2: include workTrain identity in route ID so
+        // multi-line variants for the same interchange are unique.
+        const trainSuffix = workTrain.id
+          ? `-${String(workTrain.id).slice(0, 8)}`
+          : (workTrain.route_number ? `-${String(workTrain.route_number)}` : '');
+        routes.push({
+          id: `multi-tram-train-${trainStation.name.replace(/\s+/g, '-').toLowerCase()}${trainSuffix}`,
+          name: `Tram → ${trainStation.name} → Train`,
+          description: includeCoffee ? `Home → Coffee → Tram → Train → Work` : `Home → Tram → Train → Work`,
+          type: 'multi-modal',
+          via: trainStation.name,
+          totalMinutes,
+          legs
+        });
       }
-      
-      legs.push({ 
-        type: 'tram', 
-        routeNumber: homeTram.route_number || '',
-        origin: { name: homeTram.name }, 
-        destination: { name: trainStation.name }, 
-        originStop: homeTram.name,
-        minutes: tramTime 
-      });
-      legs.push({ type: 'walk', to: 'train platform', minutes: walkToTrain, stationName: trainStation.name });
-      legs.push({
-        type: 'train',
-        routeNumber: workTrain.route_number || '',
-        lineName: workTrain.line_name || workTrain.route_name || '',
-        origin: { name: trainStation.name },
-        destination: { name: resolvedWorkStation },
-        originStation: trainStation.name,
-        minutes: trainTime
-      });
-      // v5.8.1: workName and walkToWorkFinal computed above so totalMinutes is accurate.
-      legs.push({ type: 'walk', to: 'work', minutes: walkToWorkFinal, workName });
-
-      routes.push({
-        id: `multi-tram-train-${trainStation.name.replace(/\s+/g, '-').toLowerCase()}`,
-        name: `Tram → ${trainStation.name} → Train`,
-        description: includeCoffee ? `Home → Coffee → Tram → Train → Work` : `Home → Tram → Train → Work`,
-        type: 'multi-modal',
-        via: trainStation.name,
-        totalMinutes,
-        legs
-      });
     }
-    
+
     return routes;
   }
 
@@ -1930,6 +2411,30 @@ export class CommuteCompute {
           bypassLeg.destinationName = null; // Clear cafe destination name
           bypassLeg.cafeName = null;
           bypassLeg.coffeeBypass = true;  // Flag for renderer subtitle
+        }
+        // CC-FIX-13Pd-4: walk-only journey with embedded coffee. The
+        // pre-coffee walk goes home→cafe; the post-coffee walk goes
+        // cafe→work. There is no postCafeLeg because the journey is
+        // bookended by walks. Pre-v5.16.1 the bypass branch above was
+        // gated on `postCafeLeg`, leaving the cafe-skip case with two
+        // disjoint walks (the renderer would draw both as separate
+        // legs even after the coffee was marked skipped). The new
+        // branch absorbs walk-from-cafe into walk-to-cafe and rewrites
+        // the destination to 'work' (or whatever the walk-from-cafe
+        // declared its terminus as).
+        else if (walkToCafeIdx >= 0 && walkFromCafeIdx >= 0 && !postCafeLeg) {
+          const bypassLeg = routeLegs[walkToCafeIdx];
+          const walkFromCafeLeg = routeLegs[walkFromCafeIdx];
+          const walkFromCafeMins = walkFromCafeLeg.minutes || walkFromCafeLeg.durationMinutes || 0;
+          const walkToCafeMins = bypassLeg.minutes || bypassLeg.durationMinutes || 0;
+          bypassLeg.minutes = walkToCafeMins + walkFromCafeMins;
+          bypassLeg.durationMinutes = bypassLeg.minutes;
+          // Re-target bypass to walk-from-cafe's terminus (typically 'work')
+          bypassLeg.to = walkFromCafeLeg.to || walkFromCafeLeg.workName || 'work';
+          bypassLeg.workName = walkFromCafeLeg.workName || bypassLeg.workName;
+          bypassLeg.destinationName = null;
+          bypassLeg.cafeName = null;
+          bypassLeg.coffeeBypass = true;
         }
 
         // Mark walk-from-cafe for removal (absorbed into bypass walk)

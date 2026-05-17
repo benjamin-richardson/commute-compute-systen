@@ -106,16 +106,19 @@ class AltTransit {
       localHour
     } = params || {};
 
-    // Only activate when transit is unavailable
+    // Only activate when transit is unavailable.
+    // v5.16.0 CC-FIX-13J — closed null-surface canon: every return path
+    // emits a non-null `surface` field; consumers MUST be able to rely on
+    // that without a null check. The discriminator is `_surfaceSource`.
     if (!transitNotice) {
-      return this._buildInactiveResult();
+      return this._buildInactiveResult('inactive-no-transit-notice');
     }
 
     // Estimate distance from walk time
     const walkMins = typeof totalWalkMins === 'number' ? totalWalkMins : this._estimateWalkMins(legs);
 
     if (!walkMins || walkMins <= 0) {
-      return this._buildInactiveResult();
+      return this._buildInactiveResult('inactive-zero-distance');
     }
 
     const distanceKm = (walkMins / 60) * WALK_SPEED_KMH;
@@ -138,7 +141,13 @@ class AltTransit {
       bike,
       walkMins,
       displayLine,
-      detailLine: 'WALK ' + walkMins + ' MIN TOTAL'
+      detailLine: 'WALK ' + walkMins + ' MIN TOTAL',
+      // v5.16.0 CC-FIX-13J — closed null-surface canon: active path mirrors
+      // displayLine onto a non-null `surface` field with a stable
+      // `_surfaceSource` discriminator. Consumers reading `result.surface`
+      // can rely on a non-null string on every code path.
+      surface: displayLine,
+      _surfaceSource: 'active-recommendation'
     };
   }
 
@@ -275,9 +284,25 @@ class AltTransit {
 
   /**
    * Build inactive result when alt transit is not needed.
+   *
+   * v5.16.0 CC-FIX-13J — closed null-surface canon. Every inactive path
+   * carries a non-null `surface` field plus a `_surfaceSource` reason
+   * token. The `displayLine` field stays nullable for back-compat with
+   * existing renderer fallbacks; downstream consumers should migrate to
+   * `surface` and rely on it being non-null. The two known reason tokens
+   * map to distinct surface strings so the user can tell at-a-glance
+   * whether transit is actually fine ('No alternative needed') or
+   * whether the engine couldn't compute a useful estimate ('No
+   * alternative available').
+   *
+   * @param {string} [reasonToken='inactive-no-transit-notice'] - `_surfaceSource` discriminator
    * @returns {Object} Inactive result
    */
-  _buildInactiveResult() {
+  _buildInactiveResult(reasonToken) {
+    const _reason = reasonToken || 'inactive-no-transit-notice';
+    const _surface = _reason === 'inactive-zero-distance'
+      ? 'No alternative available'
+      : 'No alternative needed';
     return {
       active: false,
       distanceKm: null,
@@ -287,7 +312,16 @@ class AltTransit {
       bike: null,
       walkMins: null,
       displayLine: null,
-      detailLine: null
+      detailLine: null,
+      surface: _surface,
+      _surfaceSource: _reason,
+      // v5.17.51 L2a — Diagnostic instrumentation surfaces which gate fires.
+      // RC: v5.17.50 cycle 20 showed alt_transit_active=false on 30/30 samples
+      // but the response carried no signal about WHICH gate (transitNotice
+      // null OR walkMins<=0). L2a stamps _l2InactiveReason on every inactive
+      // return so the response surface (alt_transit_l2_reason) lets
+      // deploy-verify cycle 21+ audit the engine gate behavior over time.
+      _l2InactiveReason: _reason
     };
   }
 }

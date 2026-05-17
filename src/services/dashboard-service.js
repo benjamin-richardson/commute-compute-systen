@@ -385,16 +385,16 @@ class DashboardService {
 
     if (forceAll) {
       // Mark all zones as changed
-      result.zones.forEach(z => {
+      for (const z of result.zones) {
         if (!z.changed) {
           z.changed = true;
-          z.imageBase64 = this.renderer.renderSingleZone(
+          z.imageBase64 = await this.renderer.renderSingleZone(
             z.id,
             result.data,
             this.renderer.getDeviceConfig(deviceType)
           );
         }
-      });
+      }
     }
 
     return result;

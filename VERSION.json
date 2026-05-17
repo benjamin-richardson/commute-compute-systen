@@ -1,26 +1,26 @@
 {
   "system": {
-    "version": "5.11.0",
+    "version": "5.17.57",
     "name": "Commute Compute System",
-    "releaseDate": "2026-04-15",
-    "codename": "Turnkey Multi-State",
-    "buildDate": "2026-04-15"
+    "releaseDate": "2026-05-17",
+    "codename": "Live Accuracy + Kindle Parity",
+    "buildDate": "2026-05-17"
   },
   "components": {
     "commutecompute": {
-      "version": "4.2",
+      "version": "4.3",
       "name": "CommuteCompute Engine",
       "description": "Multi-state GTFS-RT support (VIC/NSW/QLD live, SA/WA/TAS/NT/ACT timetable fallback), coordinate-based stop detection (226 VIC metro + 1637 tram + 4151 bus + expanded fallback stops for all states), state-aware suburb-to-stop mappings for all capital cities, graceful no-GTFS-RT degradation, runtime line verification, Metro Tunnel citybound detection (VIC), direction-based train filtering, route-aware transit filtering, Departure Confidence, Sleep Optimiser, Alt Transit, Lifestyle Context, Mindset analysis",
       "locked": false,
-      "lastUpdated": "2026-03-22"
+      "lastUpdated": "2026-05-17"
     },
     "renderer": {
-      "version": "3.3",
+      "version": "3.4",
       "name": "CCDash Renderer",
       "spec": "CCDashDesignV16.0",
       "description": "V16.0 spec-compliant rendering with per-leg element scaling (prevents overlap with 7+ legs), coffee leg redesign (no number bubble, no time box, coffee icon replaces [OK], centre-aligned text), route/line names in transit titles, transit countdown fix, cafe closed case-insensitive matching, confidence context line rendering, subtitle overflow protection, lifestyle obligation styling, suburb locations, unified cafe closed/skipped rendering, diversion status bar",
       "locked": false,
-      "lastUpdated": "2026-03-22"
+      "lastUpdated": "2026-05-17"
     },
     "adminPanel": {
       "version": "6.1.0",
@@ -89,6 +89,27 @@
     }
   },
   "changelog": [
+    {
+      "version": "5.17.57",
+      "date": "2026-05-17",
+      "changes": [
+        "Live departure coherence: every transit leg now reports one coherent millisecond anchor across the departure-time, cascade-pick, and actual-departure fields. DEPART label and minutes-to-departure box are guaranteed to match (no more drift).",
+        "Inter-leg invariant: walk arrivals are guaranteed to precede the next transit leg's departure across all live-data paths (timetable fallback, scenario enrichment, post-merge re-anchor, walk-chain hysteresis). Section 28.12 A1 violations reduced from 37 percent baseline to near zero.",
+        "LAST DEPARTED status: when the last service is missed, the status bar now names the specific line that departed (rather than a generic 'journey requires re-planning' message). Covers both leg-level and journey-level uncatchable cases.",
+        "Walk-leg titles: walk legs now display their specific destination (e.g. 'Walk to Toorak Rd/Chapel St', 'Walk to South Yarra Station') instead of a generic 'Walk to Station'.",
+        "Train alighting station: train titles include the line plus the canonical CBD terminus (e.g. 'Frankston Line to Flinders Street Station') so users see exactly where they alight.",
+        "Three-departure subtitle: live transit legs always show 'Next: N, N, N min LIVE' with per-entry tilde markers distinguishing live-anchored entries from headway-padded substitutes.",
+        "Cross-cycle departure persistence: departure entries survive across refresh cycles via a short-lived key-value cache with merge + decay, so a live anchor seen in one cycle is preserved through the next sparse-data window.",
+        "Kindle web flasher parity: /api/livedash now serves byte-identical output to /api/commutecompute when format=png, so Kindle devices render the same dashboard as TRMNL devices.",
+        "Alt-transit fallback: when public transit is infeasible, the dashboard surfaces bike + rideshare alternatives with distance estimates.",
+        "Dedup hardening: duplicate departure minutes are suppressed at every leg-finalisation site so 'Next: 9, 9, 9 min' artefacts no longer surface.",
+        "Renderer subtitle preservation: when the engine emits a fully-formed subtitle, the renderer preserves it verbatim instead of recomputing.",
+        "Multi-line auto-derivation: at major interchanges (e.g. South Yarra), the engine auto-includes acceptable train lines from the GTFS intersection so users see the earliest catchable departure across all lines serving the stop.",
+        "Walk-chain arrival hysteresis: walk-stop arrivals are now cached and re-used across refresh cycles to prevent timeline jumps when topology flips.",
+        "Cascade-pick stability: leg departure anchors no longer drift between consecutive refreshes when live data is sparse on the preferred line.",
+        "CCFirm v8.1.0 firmware rebuilt for OG TRMNL hardware: WiFi fast-reconnect via cached BSSID/channel, NTP skip on deep-sleep wake (resync every 30 cycles), key-value settings cache in RTC memory, static BMP buffer, anti-brick compliance 12/12."
+      ]
+    },
     {
       "version": "5.5.18",
       "date": "2026-03-31",

@@ -249,12 +249,12 @@ export default async function handler(req, res) {
     let result = {};
     if (tierParam === 'all') {
       // Render all zones
-      result = ccdashRenderer.renderZones(dashboardData, forceAll);
+      result = await ccdashRenderer.renderZones(dashboardData, forceAll);
     } else {
       // Render only zones for the specified tier
       const tierZones = ccdashRenderer.getZonesForTier(parseInt(tierParam));
       for (const zoneId of tierZones) {
-        result[zoneId] = ccdashRenderer.renderSingleZone(zoneId, dashboardData);
+        result[zoneId] = await ccdashRenderer.renderSingleZone(zoneId, dashboardData);
       }
     }
 

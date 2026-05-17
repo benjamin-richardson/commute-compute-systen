@@ -12,6 +12,7 @@
  */
 
 import SmartRouteRecommender from './smart-route-recommender.js';
+import { gtfsRouteTypeToLegType } from '../utils/gtfs-route-type.js';
 
 class JourneyPlanner {
   constructor() {
@@ -383,8 +384,12 @@ class JourneyPlanner {
       modePriority: { train: 1, tram: 2, vline: 2, bus: 3 }
     };
 
-    // Map route_type to mode name for priority lookup
-    const routeTypeToMode = { 0: 'train', 1: 'tram', 2: 'bus', 3: 'vline' };
+    // v5.15.2 BB1: canonical GTFS route_type mapping is centralised in
+    // scripts/cc-constants.json::gtfsRouteTypeMapping. The prior inline
+    // literal { 0: 'train', 1: 'tram', 2: 'bus', 3: 'vline' } was GTFS-
+    // noncompliant — GTFS route_type=2 is heavy rail / train (Melbourne
+    // metro), not bus. That bug produced the v5.15.1 BUS-icon-on-train-
+    // leg regression caught by deploy-verify.
     const maxDist = prefs.walking?.maxDistanceMeters || 500;
     const idealDist = prefs.walking?.idealDistanceMeters || 300;
     const walkWeight = prefs.walking?.weightFactor || 2.0;
@@ -419,15 +424,15 @@ class JourneyPlanner {
           const distDiff = (a.distance * walkWeight) - (b.distance * walkWeight);
           if (Math.abs(distDiff) > 50) return distDiff; // Significant distance difference
           // If similar distance, prefer better mode
-          const aMode = routeTypeToMode[a.route_type] || 'bus';
-          const bMode = routeTypeToMode[b.route_type] || 'bus';
+          const aMode = gtfsRouteTypeToLegType(a.route_type);
+          const bMode = gtfsRouteTypeToLegType(b.route_type);
           const aPriority = prefs.modePriority[aMode] || 4;
           const bPriority = prefs.modePriority[bMode] || 4;
           return aPriority - bPriority;
         }
         // Default: mode first, then distance
-        const aMode = routeTypeToMode[a.route_type] || 'bus';
-        const bMode = routeTypeToMode[b.route_type] || 'bus';
+        const aMode = gtfsRouteTypeToLegType(a.route_type);
+        const bMode = gtfsRouteTypeToLegType(b.route_type);
         const aPriority = prefs.modePriority[aMode] || 4;
         const bPriority = prefs.modePriority[bMode] || 4;
         if (aPriority !== bPriority) return aPriority - bPriority;
@@ -779,20 +784,21 @@ class JourneyPlanner {
   scoreRoute(stops, routePrefs) {
     const walkWeight = routePrefs?.walking?.weightFactor || 2.0;
     const modePriority = routePrefs?.modePriority || { train: 1, tram: 2, vline: 2, bus: 3 };
-    const routeTypeToMode = { 0: 'train', 1: 'tram', 2: 'bus', 3: 'vline' };
-    
+    // v5.15.2 BB1: canonical mapping via gtfsRouteTypeToLegType (see
+    // src/utils/gtfs-route-type.js + scripts/cc-constants.json).
+
     let score = 0;
-    
+
     // Walking penalty (weighted)
     for (const stop of stops) {
       if (stop.distance) {
         score += (stop.distance / 100) * walkWeight;
       }
     }
-    
+
     // Mode preference bonus
     for (const stop of stops) {
-      const mode = routeTypeToMode[stop.route_type] || 'bus';
+      const mode = gtfsRouteTypeToLegType(stop.route_type);
       score += modePriority[mode] || 3;
     }
     
