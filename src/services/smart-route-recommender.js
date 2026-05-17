@@ -10,6 +10,8 @@
  * Dual-licensed under AGPL-3.0 and commercial terms — see LICENSE
  */
 
+import { gtfsRouteTypeToLegType } from '../utils/gtfs-route-type.js';
+
 /**
  * Route patterns that can be auto-detected
  */
@@ -801,14 +803,29 @@ export class SmartRouteRecommender {
    * Group stops by transport mode
    */
   groupByMode(stops) {
-    const grouped = { train: [], tram: [], bus: [], vline: [] };
-    const modeMap = { 0: 'train', 1: 'tram', 2: 'bus', 3: 'vline' };
-    
+    // v5.15.2 BB1: canonical GTFS route_type mapping. The 'vline' bucket
+    // is retained for back-compat on the output shape — downstream
+    // consumers expect the key to exist even if it resolves to [] under
+    // the canonical mapping (V/Line is route_type=2 and groups into
+    // 'train' under GTFS; any V/Line-specific handling is done by
+    // agency_id / routeId prefix elsewhere).
+    const grouped = { train: [], tram: [], bus: [], vline: [], ferry: [] };
+
     for (const stop of stops) {
-      const mode = modeMap[stop.route_type] || 'bus';
-      grouped[mode].push(stop);
+      const mode = gtfsRouteTypeToLegType(stop.route_type);
+      // v5.15.10 CC-FIX-10D: skip stops whose GTFS route_type does not
+      // classify to a canonical CCDash mode. The pre-v5.15.10 default
+      // silently bucketed these as 'bus' — a source of the BUS-icon-on-
+      // train-leg regression when an unknown route_type leaked through
+      // the cascade.
+      if (mode == null) continue;
+      if (Array.isArray(grouped[mode])) {
+        grouped[mode].push(stop);
+      } else {
+        grouped[mode] = [stop];
+      }
     }
-    
+
     return grouped;
   }
 
@@ -841,8 +858,12 @@ export class SmartRouteRecommender {
   }
 
   getModeName(routeType) {
-    const names = { 0: 'train', 1: 'tram', 2: 'bus', 3: 'vline' };
-    return names[routeType] || 'transit';
+    // v5.15.2 BB1: canonical GTFS route_type mapping.
+    // v5.15.10 CC-FIX-10D: unknown route_type now returns null from the
+    // canonical helper; fall back to the generic 'transit' label here
+    // rather than letting null leak into the UI surface.
+    if (routeType == null) return 'transit';
+    return gtfsRouteTypeToLegType(routeType) || 'transit';
   }
 
   capitalize(str) {

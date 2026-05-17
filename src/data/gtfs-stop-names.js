@@ -18,6 +18,12 @@
 import { VIC_METRO_STATIONS, VIC_TRAM_STOPS, VIC_BUS_STOPS, VIC_SUBURB_STOPS, VIC_TRAM_STOPS_WITH_COORDS, VIC_BUS_STOPS_WITH_COORDS } from './vic/gtfs-reference.js';
 import { haversine } from '../utils/haversine.js';
 import { findNearestStop } from './fallback-timetables.js';
+// Phase 4 J1 (v5.17.0): reachability-weighted scoring for the resolver tier.
+// `findNearestStops` consults the TripPattern reachability set when picking
+// among multiple train candidates so a Metro Tunnel-only station does not
+// beat the universal Flinders Street platform purely on Haversine distance
+// (the v5.16.18 "Town Hall over Flinders" anti-pattern).
+import { getStopReachabilityWeight, getStopClass } from '../services/gtfs-reachability.js';
 
 /**
  * GTFS Stop ID to actual stop NAME mapping
@@ -65,6 +71,44 @@ export function getStopNameById(stopId) {
   if (GTFS_STOP_NAMES[id]) return cleanStopName(GTFS_STOP_NAMES[id]);
   // Station code lookup (3-letter codes like 'SYR' → 'South Yarra Station')
   if (VIC_METRO_STATIONS[id]) return cleanStopName(VIC_METRO_STATIONS[id].name);
+  return null;
+}
+
+/**
+ * v5.17.52 M1 — Resolve a transit line to its canonical CBD terminus station name.
+ *
+ * RC: founder cycle 21 turn surfaced train leg titles showing generic "City"
+ * instead of a specific station name. Cycle 20 sample-18 evidence:
+ *   alightingStop.name: 'City' (scrubbed)
+ *   alightingStop.stopId: '26554' (Town Hall — Metro Tunnel only, unreachable from Frankston)
+ *   alightingStop.source: 'reachability-corrected-headsign'
+ * The v5.17.34 Y5 reachability check correctly rejected Town Hall (Metro Tunnel
+ * only) on a Frankston train, falling through to generic 'City'. M1 adds a
+ * line-aware canonical CBD terminus fallback BEFORE the generic 'City' scrub
+ * fires — every VIC metro line terminates at Flinders Street Station directly
+ * OR via City Loop, so it is always reachable + safe.
+ *
+ * Generic by construction: state-keyed lookup; returns null when no canonical
+ * terminus mapping exists for the state (preserving the existing 'City'
+ * fallback behaviour for unmapped states like NSW/QLD/etc.).
+ *
+ * @param {string} lineName - Transit line name (e.g., 'Frankston', 'Sandringham')
+ * @param {string} state - User's state code (e.g., 'VIC')
+ * @returns {string|null} Canonical CBD terminus station name, or null
+ */
+export function getLineCanonicalCbdTerminus(lineName, state) {
+  if (!lineName || !state) return null;
+  const _state = String(state).toUpperCase();
+  // VIC: every metro line terminates at Flinders Street Station directly OR
+  // via City Loop. Universal canonical CBD terminus per VIC_GTFS_REFERENCE.
+  // Reachable from any VIC metro line (Frankston/Sandringham/Cranbourne/
+  // Pakenham/Lilydale/Belgrave/Alamein/Glen Waverley/Hurstbridge/Mernda/
+  // Werribee/Williamstown/Sunbury/Craigieburn/Upfield).
+  if (_state === 'VIC') return 'Flinders Street Station';
+  // NSW/QLD/SA/WA/TAS/NT/ACT — no canonical mapping yet; return null so
+  // the existing 'City' fallback preserves prior behaviour. Future cycles
+  // can add per-state canonical terminus mappings without breaking the
+  // generic-by-construction contract.
   return null;
 }
 
@@ -246,6 +290,48 @@ export function lookupMetroStationCoords(stationCode) {
 }
 
 /**
+ * v5.17.24 R3 — name-based metro station lookup for Q2 transfer-point
+ * alighting fallback. v5.17.23 Q2's `_resolveOriginCoords` in
+ * api/commutecompute.js depends on `leg.originStopId` / `leg.boardingStopId`
+ * to resolve coords. Cycle 1 + cycle 2 evidence: ALL 19 tram-train samples
+ * shipped `_transferPointResolutionFailed: 'no-coords-for-next-transit-origin'`
+ * because train legs ship `originStation: "South Yarra Station"` (string) but
+ * `originStopId: null` and `boardingStopId: null` on the planner output.
+ *
+ * R3 enables Step 2 fallback: when stopId-based lookups return null AND
+ * `leg.originStation` is a non-null string, search VIC_METRO_STATIONS by
+ * `station.name` (case-insensitive, normalised via cleanStopName). Returns
+ * `{ code, lat, lon, name }` or null.
+ *
+ * Generic by construction: state-aware via the imported VIC_METRO_STATIONS
+ * registry; cleanStopName normalises naming variations (suffix "Station"
+ * vs no suffix, capitalisation, surrounding whitespace); falls through
+ * gracefully when no match.
+ *
+ * @param {string} name - Free-form station name string (e.g. "South Yarra Station")
+ * @returns {{ code: string, lat: number, lon: number, name: string }|null}
+ */
+export function lookupMetroStationByName(name) {
+  if (!name || typeof name !== 'string') return null;
+  const cleaned = cleanStopName(name).toLowerCase().trim();
+  if (cleaned.length === 0) return null;
+  for (const [code, station] of Object.entries(VIC_METRO_STATIONS)) {
+    if (!station || !station.name) continue;
+    const stationCleaned = cleanStopName(station.name).toLowerCase().trim();
+    if (stationCleaned === cleaned
+        || stationCleaned === cleaned + ' station'
+        || cleaned === stationCleaned + ' station'
+        || stationCleaned.replace(/\s*station\s*$/, '') === cleaned.replace(/\s*station\s*$/, '')) {
+      const coords = lookupMetroStationCoords(code);
+      if (coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lon)) {
+        return { code, lat: coords.lat, lon: coords.lon, name: station.name };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * v5.9.6 (BB1): Find the closest tram stop to a target coordinate. Used
  * when a station override changes the user's alighting point — the engine
  * must re-select the tram stop nearest to the new target (train station,
@@ -317,15 +403,85 @@ export function findNearestStops(lat, lon, options = {}) {
   const _trainCandidates = [];
 
   // Train: search VIC_METRO_STATIONS (now with coords)
+  // Phase 4 J1 (v5.17.0): collect every candidate within radius. The winner is
+  // selected below by reachability-weighted score, NOT pure distance.
   for (const [code, station] of Object.entries(VIC_METRO_STATIONS)) {
     if (!station.lat || !station.lon) continue;
     const dist = haversine(lat, lon, station.lat, station.lon);
     if (dist <= radius) {
-      _trainCandidates.push({ id: code, name: cleanStopName(station.name), distance: dist });
-      if (!result.train || dist < result.train.distance) {
-        result.train = { id: code, name: cleanStopName(station.name), lat: station.lat, lon: station.lon, distance: dist, platforms: station.platforms };
+      _trainCandidates.push({
+        id: code,
+        name: cleanStopName(station.name),
+        lat: station.lat,
+        lon: station.lon,
+        distance: dist,
+        platforms: station.platforms,
+      });
+    }
+  }
+  // Phase 4 J1: reachability-weighted train selection.
+  // Each candidate's score = (reachabilityWeight × 1000) − distanceMetres.
+  // Universal-class stops (e.g. Flinders Street) outrank exclusive-class stops
+  // (e.g. Town Hall, metro_tunnel-only) even when the exclusive stop is closer
+  // on the haversine ground. Tie-breaks fall through to distance via the score
+  // formula. Generic via `setReachabilityClasses` for non-Vic deployments.
+  if (_trainCandidates.length > 0) {
+    let best = null;
+    let bestScore = -Infinity;
+    let runnerUp = null;
+    let runnerUpScore = -Infinity;
+    for (const cand of _trainCandidates) {
+      const w = getStopReachabilityWeight(cand.id);
+      const score = w * 1000 - cand.distance;
+      cand._reachabilityWeight = w;
+      cand._reachabilityClass = getStopClass(cand.id);
+      cand._score = score;
+      if (score > bestScore) {
+        runnerUp = best;
+        runnerUpScore = bestScore;
+        best = cand;
+        bestScore = score;
+      } else if (score > runnerUpScore) {
+        runnerUp = cand;
+        runnerUpScore = score;
       }
     }
+    // v5.17.5 AV (RC: PTV/GTFS stop-ID format mismatch): the
+    // reachability classes (METRO_TUNNEL_STOP_IDS, CITY_LOOP_STOP_IDS)
+    // are populated with GTFS platform IDs (e.g. "26554"); but
+    // `best.id` here is the PTV station code (e.g. "THL"). Prefer the
+    // first GTFS platform ID for `id` so downstream reachability
+    // predicates (lineServesStop, lineNameServesStop, classifyStop)
+    // see the same key the class registry uses. The PTV code is
+    // preserved as `_ptvCode` for diagnostic + display continuity.
+    // Generic by construction — works regardless of state because
+    // GTFS platforms are universal. See DEVELOPMENT-RULES §36.10.
+    result.train = {
+      id: (best.platforms && best.platforms[0]) || best.id,
+      _ptvCode: best.id,
+      name: best.name,
+      lat: best.lat,
+      lon: best.lon,
+      distance: best.distance,
+      platforms: best.platforms,
+    };
+    // Phase 4 J1 diagnostic: the resolver-tier decision is preserved on the
+    // result so downstream consumers (the API handler, deploy-verify swarm)
+    // can confirm a reachable stop was picked.
+    result._trainReachability = {
+      candidates: _trainCandidates.length,
+      selectedId: best.id,
+      selectedClass: best._reachabilityClass,
+      selectedWeight: best._reachabilityWeight,
+      selectedDistanceM: Math.round(best.distance),
+      selectedScore: Math.round(best._score),
+      runnerUpId: runnerUp ? runnerUp.id : null,
+      runnerUpClass: runnerUp ? runnerUp._reachabilityClass : null,
+      runnerUpWeight: runnerUp ? runnerUp._reachabilityWeight : null,
+      runnerUpDistanceM: runnerUp ? Math.round(runnerUp.distance) : null,
+      runnerUpScore: runnerUp ? Math.round(runnerUp._score) : null,
+      weightingPolicy: 'reachability-weighted',
+    };
   }
 
   // Tram: search VIC_TRAM_STOPS_WITH_COORDS
@@ -405,11 +561,23 @@ export function findNearestStopsMultiple(lat, lon, options = {}) {
   const buses = [];
 
   // Train: search VIC_METRO_STATIONS
+  // Phase 4 J1 (v5.17.0): collect candidates with reachability metadata so the
+  // dropdown sort below can rank universal-class stops above exclusive-class
+  // ones — mirroring the auto-select policy in findNearestStops.
   for (const [code, station] of Object.entries(VIC_METRO_STATIONS)) {
     if (!station.lat || !station.lon) continue;
     const dist = haversine(lat, lon, station.lat, station.lon);
     if (dist <= radius) {
-      trains.push({ id: code, name: cleanStopName(station.name), lat: station.lat, lon: station.lon, distance: Math.round(dist), platforms: station.platforms });
+      trains.push({
+        id: code,
+        name: cleanStopName(station.name),
+        lat: station.lat,
+        lon: station.lon,
+        distance: Math.round(dist),
+        platforms: station.platforms,
+        reachabilityClass: getStopClass(code),
+        reachabilityWeight: getStopReachabilityWeight(code),
+      });
     }
   }
 
@@ -429,8 +597,16 @@ export function findNearestStopsMultiple(lat, lon, options = {}) {
     }
   }
 
-  // Sort by distance and take top N
-  trains.sort((a, b) => a.distance - b.distance);
+  // Sort by distance and take top N.
+  // Phase 4 J1: train sort uses (reachabilityWeight × 1000 - distance) so the
+  // dropdown surfaces universal stops (e.g. Flinders Street) above exclusive
+  // stops (e.g. Town Hall) even when the exclusive stop is geographically
+  // closer. Tram and bus sorts stay distance-only (Phase 4 scope is trains).
+  trains.sort((a, b) => {
+    const scoreA = (a.reachabilityWeight || 1) * 1000 - a.distance;
+    const scoreB = (b.reachabilityWeight || 1) * 1000 - b.distance;
+    return scoreB - scoreA;
+  });
   trams.sort((a, b) => a.distance - b.distance);
   buses.sort((a, b) => a.distance - b.distance);
 
@@ -457,6 +633,45 @@ export function findNearestStopsMultiple(lat, lon, options = {}) {
  * @param {string} state - Australian state code (e.g. 'VIC', 'NSW'). Defaults to 'VIC'.
  * @returns {Object} Stop IDs and detected suburb info
  */
+/**
+ * v5.17.3 AF (RC: U2 wire bypass on coord branches) — `_trainReachability`
+ * payload builder. The v5.17.2 U2 fix landed only on the suburb-name branch
+ * of `detectStopIdsFromAddress`, so the v5.17.2 deploy-verify saw
+ * `workStopResolution: null` on 30/30 samples whenever the work address
+ * resolved via the coord path (the common case for a CBD address).
+ *
+ * AF extends the diagnostic to ALL resolver branches (VIC coord, non-VIC
+ * coord, non-VIC suburb, VIC suburb) using the same `getStopClass` +
+ * `getStopReachabilityWeight` helpers. `source` is the branch tag so
+ * deploy-verify can audit which path resolved the work stop.
+ *
+ * Generic by construction — `getStopClass` and `getStopReachabilityWeight`
+ * are class-aware via `setReachabilityClasses()`. Non-Vic deployments
+ * receive the diagnostic shape with their own classification.
+ *
+ * See DEVELOPMENT-RULES §36.8.
+ */
+function buildTrainReachabilityDiag(stopId, source, distanceM = null) {
+  if (!stopId) return null;
+  const _cls = getStopClass(stopId);
+  const _w = getStopReachabilityWeight(stopId);
+  return {
+    candidates: 1,
+    selectedId: stopId,
+    selectedClass: _cls,
+    selectedWeight: _w,
+    selectedDistanceM: distanceM,
+    selectedScore: _w * 1000 - (Number.isFinite(distanceM) ? distanceM : 0),
+    runnerUpId: null,
+    runnerUpClass: null,
+    runnerUpWeight: null,
+    runnerUpDistanceM: null,
+    runnerUpScore: null,
+    weightingPolicy: 'reachability-weighted',
+    source,
+  };
+}
+
 export function detectStopIdsFromAddress(address, coords = null, state = 'VIC') {
   // Non-VIC states: coordinate-based detection from fallback data, then suburb name matching
   if (state !== 'VIC') {
@@ -475,7 +690,9 @@ export function detectStopIdsFromAddress(address, coords = null, state = 'VIC') 
         detectedSuburb: null,
         stationName: nearestTrain?.name || nearestTram?.name || null,
         line: null,
-        source: 'coordinates-fallback'
+        source: 'coordinates-fallback',
+        // v5.17.3 AF: surface reachability diagnostic on non-VIC coord branch.
+        _trainReachability: buildTrainReachabilityDiag(nearestTrain?.id, 'coordinates-fallback'),
       };
     }
 
@@ -495,7 +712,9 @@ export function detectStopIdsFromAddress(address, coords = null, state = 'VIC') 
             detectedSuburb: suburb,
             stationName: ids.stationName || null,
             line: null,
-            source: 'suburb-state'
+            source: 'suburb-state',
+            // v5.17.3 AF: surface reachability diagnostic on non-VIC suburb branch.
+            _trainReachability: buildTrainReachabilityDiag(ids.trainStation, 'suburb-state'),
           };
         }
       }
@@ -516,7 +735,12 @@ export function detectStopIdsFromAddress(address, coords = null, state = 'VIC') 
       detectedSuburb: null,
       stationName: nearest.train?.name || null,
       line: null,
-      source: 'coordinates'
+      source: 'coordinates',
+      // v5.17.3 AF: surface reachability diagnostic on VIC coord branch.
+      // findNearestStops already emits its own _trainReachability via Phase
+      // 4 J1 scoring; pass-through if present, otherwise build from helper.
+      _trainReachability: nearest._trainReachability
+        || buildTrainReachabilityDiag(nearest.train?.id, 'coordinates'),
     };
   }
 
@@ -532,15 +756,46 @@ export function detectStopIdsFromAddress(address, coords = null, state = 'VIC') 
   for (const suburb of suburbs) {
     if (addressLower.includes(suburb)) {
       const ids = MELBOURNE_STOP_IDS[suburb];
+      const _trainStopId = ids.trainStation || null;
+      // v5.17.2 U2 (RC2): suburb-name resolver path now surfaces the same
+      // `_trainReachability` payload that the coord-path `findNearestStops`
+      // emits. Without it, `_liveDataDiag.workStopResolution` was absent on
+      // every v5.17.1 sample (workStopResolution=0/30) because suburb-name
+      // resolution bypasses `findNearestStops` entirely. The diagnostic is
+      // single-candidate (no scoring; the suburb-name match is unique) —
+      // populated so deploy-verify gate 10a can confirm reachability
+      // awareness reaches every resolver path. Generic via getStopClass /
+      // getStopReachabilityWeight (DEVELOPMENT-RULES §36.7).
+      let _trainReachability = null;
+      if (_trainStopId) {
+        const _cls = getStopClass(_trainStopId);
+        const _w = getStopReachabilityWeight(_trainStopId);
+        _trainReachability = {
+          candidates: 1,
+          selectedId: _trainStopId,
+          selectedClass: _cls,
+          selectedWeight: _w,
+          selectedDistanceM: null, // suburb-name match — no distance metric
+          selectedScore: _w * 1000,
+          runnerUpId: null,
+          runnerUpClass: null,
+          runnerUpWeight: null,
+          runnerUpDistanceM: null,
+          runnerUpScore: null,
+          weightingPolicy: 'reachability-weighted',
+          source: 'suburb-name',
+        };
+      }
       return {
-        trainStopId: ids.trainStation || null,
+        trainStopId: _trainStopId,
         tramStopId: ids.tram || null,
         tramRouteNumber: null,
         busStopId: ids.bus || null,
         detectedSuburb: suburb,
         stationName: ids.stationName || null,
         line: null,
-        source: 'suburb'
+        source: 'suburb',
+        _trainReachability,
       };
     }
   }

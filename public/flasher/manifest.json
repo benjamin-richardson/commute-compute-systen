@@ -1,6 +1,6 @@
 {
   "name": "Commute Compute",
-  "version": "8.10",
+  "version": "8.1.0",
   "home_assistant_domain": "commute_compute",
   "funding_url": "https://gitlab.com/angusbergman/commute-compute-system",
   "new_install_prompt_erase": true,

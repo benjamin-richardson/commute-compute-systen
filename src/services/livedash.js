@@ -23,8 +23,50 @@
  * Dual-licensed under AGPL-3.0 and commercial terms — see LICENSE
  */
 
-import { createCanvas } from '@napi-rs/canvas';
+import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
 import CommuteCompute from '../engines/commute-compute.js';
+import { gtfsRouteTypeToLegType } from '../utils/gtfs-route-type.js';
+import { threshold1Bit, SAFE_AREA_X } from './ccdash-renderer.js';
+
+// v5.15.0 M-A: register Inter on the livedash canvas renderer. Prior
+// to this cycle livedash referenced `sans-serif` in every `ctx.font`
+// assignment, and the Vercel serverless runtime has no `sans-serif`
+// fallback installed — glyphs rendered as invisible zero-width boxes
+// on the TRMNL preview while ccdash-renderer's status-bar output was
+// fine (it already registered Inter). The registration below mirrors
+// ccdash-renderer's `loadFonts()` and is executed at module init so
+// the first render on a cold-start Vercel worker has glyphs.
+const __livedashFilename = fileURLToPath(import.meta.url);
+const __livedashDirname = path.dirname(__livedashFilename);
+let livedashFontsLoaded = false;
+function loadLivedashFonts() {
+  if (livedashFontsLoaded) return;
+  const possiblePaths = [
+    path.join(process.cwd(), 'fonts'),
+    path.join(__livedashDirname, '../../fonts'),
+    path.join(__livedashDirname, '../../../fonts'),
+    '/var/task/fonts',
+  ];
+  for (const fontsDir of possiblePaths) {
+    try {
+      const boldPath = path.join(fontsDir, 'Inter-Bold.ttf');
+      const regularPath = path.join(fontsDir, 'Inter-Regular.ttf');
+      if (fs.existsSync(boldPath) && fs.existsSync(regularPath)) {
+        GlobalFonts.registerFromPath(boldPath, 'Inter Bold');
+        GlobalFonts.registerFromPath(regularPath, 'Inter');
+        GlobalFonts.registerFromPath(boldPath, 'Inter');
+        livedashFontsLoaded = true;
+        return;
+      }
+    } catch (_e) {
+      // continue
+    }
+  }
+}
+loadLivedashFonts();
 
 // =============================================================================
 // DEVICE CONFIGURATIONS
@@ -251,8 +293,15 @@ export class LiveDash {
     y = this.renderHeader(ctx, data, 0, scale.header);
     
     // Divider
+    // v5.14.7 B1: inset by SAFE_AREA_X on both sides so the 2-pixel divider
+    // stripe at y∈[y, y+2) does not bleed into the frame columns. Mirrors
+    // the canonical pattern already in place at ccdash-renderer.js:2782
+    // (shipping since v5.14.3). Closes Agent D blind-finding from the
+    // v5.14.6 deploy-verify: 8 black pixels were landing in the SAFE_AREA
+    // frame at y=94 and y=95 because only the status-bar band below the
+    // divider was insetted in v5.14.6 Part B.
     ctx.fillStyle = '#000';
-    ctx.fillRect(0, y, width, 2);
+    ctx.fillRect(SAFE_AREA_X, y, width - 2 * SAFE_AREA_X, 2);
     y += 2;
     
     // Summary bar
@@ -266,7 +315,14 @@ export class LiveDash {
     
     // Footer (at bottom)
     this.renderFooter(ctx, data, height - scale.footer.height, scale.footer);
-    
+
+    // v5.15.0 Part A3 — hard-threshold before PNG export so /api/livedash
+    // emits 1-bit pixels equivalent to the on-device paint. Without this,
+    // the PNG path carried 8-bit anti-aliased artefacts (deploy-verify
+    // observed 59 distinct luma values) while /api/screen?format=png
+    // already thresholded via ccdash-renderer.js:renderFullScreen.
+    threshold1Bit(canvas);
+
     return canvas.toBuffer('image/png');
   }
 
@@ -292,23 +348,23 @@ export class LiveDash {
     
     // HOME label
     ctx.fillStyle = '#000';
-    ctx.font = `600 ${Math.round(dateSize * 0.8)}px sans-serif`;
+    ctx.font = `600 ${Math.round(dateSize * 0.8)}px Inter, sans-serif`;
     ctx.fillText('HOME', 12, y + 18);
     
     // Time (12-hour format)
-    ctx.font = `900 ${timeSize}px sans-serif`;
+    ctx.font = `900 ${timeSize}px Inter, sans-serif`;
     ctx.fillText(timeStr, 12, y + height - 20);
     
     // AM/PM suffix
-    ctx.font = `600 ${Math.round(timeSize * 0.3)}px sans-serif`;
+    ctx.font = `600 ${Math.round(timeSize * 0.3)}px Inter, sans-serif`;
     const timeWidth = ctx.measureText(timeStr).width;
     ctx.fillText(ampm, 12 + timeWidth + 4, y + height - 20);
     
     // Day and date (center)
-    ctx.font = `700 ${dateSize}px sans-serif`;
+    ctx.font = `700 ${dateSize}px Inter, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText(dayStr, width / 2, y + height / 2 - 5);
-    ctx.font = `600 ${Math.round(dateSize * 0.9)}px sans-serif`;
+    ctx.font = `600 ${Math.round(dateSize * 0.9)}px Inter, sans-serif`;
     ctx.fillText(dateStr, width / 2, y + height / 2 + dateSize);
     ctx.textAlign = 'left';
     
@@ -324,13 +380,13 @@ export class LiveDash {
     
     // Temperature
     const temp = data.weather?.temp || '--';
-    ctx.font = `900 ${Math.round(timeSize * 0.5)}px sans-serif`;
+    ctx.font = `900 ${Math.round(timeSize * 0.5)}px Inter, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText(`${temp}°`, wxX + wxWidth / 2, wxY + wxHeight * 0.35);
     
     // Condition
     const condition = data.weather?.condition || 'Unknown';
-    ctx.font = `600 ${Math.round(dateSize * 0.7)}px sans-serif`;
+    ctx.font = `600 ${Math.round(dateSize * 0.7)}px Inter, sans-serif`;
     ctx.fillText(condition.substring(0, 12), wxX + wxWidth / 2, wxY + wxHeight * 0.55);
     
     // Umbrella indicator
@@ -340,12 +396,12 @@ export class LiveDash {
       ctx.fillStyle = '#000';
       ctx.fillRect(wxX + 4, umbY, wxWidth - 8, umbHeight);
       ctx.fillStyle = '#FFF';
-      ctx.font = `700 ${Math.round(umbHeight * 0.7)}px sans-serif`;
+      ctx.font = `700 ${Math.round(umbHeight * 0.7)}px Inter, sans-serif`;
       ctx.fillText('UMBRELLA', wxX + wxWidth / 2, umbY + umbHeight * 0.75);
     } else {
       ctx.strokeRect(wxX + 4, umbY, wxWidth - 8, umbHeight);
       ctx.fillStyle = '#000';
-      ctx.font = `600 ${Math.round(umbHeight * 0.65)}px sans-serif`;
+      ctx.font = `600 ${Math.round(umbHeight * 0.65)}px Inter, sans-serif`;
       ctx.fillText('NO UMBRELLA', wxX + wxWidth / 2, umbY + umbHeight * 0.75);
     }
     ctx.textAlign = 'left';
@@ -361,19 +417,30 @@ export class LiveDash {
     const { width } = this.deviceConfig;
     const { height, fontSize } = scale;
     
-    // Black background
+    // Black background.
+    // v5.14.6 Part B1: inset by SAFE_AREA_X on both sides so the frame
+    // columns (x < SAFE_AREA_X and x >= width - SAFE_AREA_X) stay pure
+    // white — matches the ccdash-renderer canonical pattern and keeps
+    // the v5.14.2 BP bezel tolerance honoured for livedash output too.
     ctx.fillStyle = '#000';
-    ctx.fillRect(0, y, width, height);
-    
+    ctx.fillRect(SAFE_AREA_X, y, width - 2 * SAFE_AREA_X, height);
+
     // Status text
     ctx.fillStyle = '#FFF';
-    ctx.font = `800 ${fontSize}px sans-serif`;
-    
+    ctx.font = `800 ${fontSize}px Inter, sans-serif`;
+
     const arriveBy = data.coffee?.arrivalTime || '09:00';
     const totalMins = data.route?.totalMinutes || '--';
-    
+
+    // v5.15.2 CC2: mirror the ccdash-renderer infeasible handling. When the
+    // upstream cascade could not produce a finite arrival the payload carries
+    // `feasible: false` and a `feasibilityAdvisory`; surface the advisory in
+    // place of a fabricated "Arrive Xpm" clock.
+    const isInfeasible = data.feasible === false;
     let statusText;
-    if (data.transit?.source === 'fallback') {
+    if (isInfeasible && data.feasibilityAdvisory) {
+      statusText = `\u26A0 ${data.feasibilityAdvisory}`;
+    } else if (data.transit?.source === 'fallback') {
       statusText = `SCHEDULED → Arrive ${arriveBy}`;
     } else if (data.coffee?.urgent) {
       statusText = `LEAVE NOW → Arrive ${arriveBy}`;
@@ -403,7 +470,7 @@ export class LiveDash {
     
     if (legs.length === 0) {
       ctx.fillStyle = '#000';
-      ctx.font = `700 ${titleSize}px sans-serif`;
+      ctx.font = `700 ${titleSize}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText('No journey configured', width / 2, startY + height / 2);
       ctx.textAlign = 'left';
@@ -477,7 +544,7 @@ export class LiveDash {
     ctx.fill();
     
     ctx.fillStyle = '#FFF';
-    ctx.font = `700 ${Math.round(circleR * 1.2)}px sans-serif`;
+    ctx.font = `700 ${Math.round(circleR * 1.2)}px Inter, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText(number.toString(), circleX, circleY + circleR / 3);
     ctx.textAlign = 'left';
@@ -489,12 +556,12 @@ export class LiveDash {
     
     // Title
     ctx.fillStyle = textColor;
-    ctx.font = `800 ${titleSize}px sans-serif`;
+    ctx.font = `800 ${titleSize}px Inter, sans-serif`;
     const titleX = boxX + 76;
     ctx.fillText(leg.title || '', titleX, y + height / 2 - 2);
     
     // Subtitle
-    ctx.font = `600 ${subtitleSize}px sans-serif`;
+    ctx.font = `600 ${subtitleSize}px Inter, sans-serif`;
     ctx.fillText(leg.subtitle || '', titleX, y + height / 2 + titleSize - 2);
     
     // Duration box
@@ -514,7 +581,7 @@ export class LiveDash {
       ctx.moveTo(durBoxX + durBoxW - 10, y + 10);
       ctx.lineTo(durBoxX + 10, y + height - 10);
       ctx.stroke();
-      ctx.font = `900 ${Math.round(durationSize * 0.4)}px sans-serif`;
+      ctx.font = `900 ${Math.round(durationSize * 0.4)}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText('CANCELLED', durBoxX + durBoxW / 2, y + height / 2 + 4);
     } else if (isSkip) {
@@ -525,17 +592,17 @@ export class LiveDash {
       ctx.lineWidth = 2;
       ctx.strokeRect(durBoxX, y, durBoxW, height);
       ctx.setLineDash([]);
-      ctx.font = `900 ${Math.round(durationSize * 0.5)}px sans-serif`;
+      ctx.font = `900 ${Math.round(durationSize * 0.5)}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText('SKIP', durBoxX + durBoxW / 2, y + height / 2 + 4);
     } else {
       ctx.fillStyle = '#000';
       ctx.fillRect(durBoxX, y, durBoxW, height);
       ctx.fillStyle = '#FFF';
-      ctx.font = `900 ${durationSize}px sans-serif`;
+      ctx.font = `900 ${durationSize}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText(leg.minutes?.toString() || '--', durBoxX + durBoxW / 2, y + height / 2 + durationSize / 3);
-      ctx.font = `600 ${Math.round(durationSize * 0.4)}px sans-serif`;
+      ctx.font = `600 ${Math.round(durationSize * 0.4)}px Inter, sans-serif`;
       ctx.fillText(leg.type === 'walk' ? 'MIN WALK' : 'MIN', durBoxX + durBoxW / 2, y + height / 2 + durationSize / 3 + durationSize * 0.4);
     }
     
@@ -550,22 +617,25 @@ export class LiveDash {
     const { width } = this.deviceConfig;
     const { height, fontSize } = scale;
     
-    // Black background
+    // Black background.
+    // v5.14.6 Part B1: inset by SAFE_AREA_X on both sides so the footer
+    // band y∈[430,480) × x<SAFE_AREA_X and x≥width-SAFE_AREA_X stay pure
+    // white, matching the ccdash-renderer canonical pattern.
     ctx.fillStyle = '#000';
-    ctx.fillRect(0, y, width, height);
-    
+    ctx.fillRect(SAFE_AREA_X, y, width - 2 * SAFE_AREA_X, height);
+
     // Destination
     ctx.fillStyle = '#FFF';
-    ctx.font = `800 ${fontSize}px sans-serif`;
+    ctx.font = `800 ${fontSize}px Inter, sans-serif`;
     ctx.fillText('WORK', 12, y + height / 2 + fontSize / 3);
     
     // ARRIVE label and time
-    ctx.font = `700 ${Math.round(fontSize * 0.8)}px sans-serif`;
+    ctx.font = `700 ${Math.round(fontSize * 0.8)}px Inter, sans-serif`;
     ctx.textAlign = 'right';
     ctx.fillText('ARRIVE', width - 80, y + height / 2 + fontSize / 4);
     
     const arriveTime = data.coffee?.arrivalTime || '09:00';
-    ctx.font = `900 ${Math.round(fontSize * 1.4)}px sans-serif`;
+    ctx.font = `900 ${Math.round(fontSize * 1.4)}px Inter, sans-serif`;
     ctx.fillText(arriveTime, width - 12, y + height / 2 + fontSize / 3);
     
     ctx.textAlign = 'left';
@@ -733,7 +803,7 @@ export class LiveDash {
    */
   drawModeIcon(ctx, type, x, y, size, color) {
     ctx.fillStyle = color;
-    ctx.font = `${size}px sans-serif`;
+    ctx.font = `${size}px Inter, sans-serif`;
     
     const icons = {
       walk: 'WALK',
@@ -805,10 +875,19 @@ export class LiveDash {
 
   /**
    * Get mode type string from numeric type
+   *
+   * v5.15.2 BB1: delegates to the canonical GTFS route_type mapping
+   * (scripts/cc-constants.json::gtfsRouteTypeMapping via
+   * src/utils/gtfs-route-type.js). The prior inline literal
+   * { 0: 'train', 1: 'tram', 2: 'bus', 3: 'train', 4: 'ferry', 5: 'lightrail' }
+   * was GTFS-noncompliant — 0 is tram (not train), 2 is rail (not bus).
    */
   getModeType(type) {
-    const types = { 0: 'train', 1: 'tram', 2: 'bus', 3: 'train', 4: 'ferry', 5: 'lightrail' };
-    return types[type] || 'transit';
+    if (type == null) return 'transit';
+    // v5.15.10 CC-FIX-10D: canonical helper now returns null on unknown
+    // GTFS route_type; fall back to generic 'transit' label instead of
+    // letting null propagate into the livedash mode field.
+    return gtfsRouteTypeToLegType(type) || 'transit';
   }
 
   /**

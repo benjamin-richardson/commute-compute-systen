@@ -530,4 +530,36 @@ class LifestyleContext {
   }
 }
 
+/**
+ * v5.16.3 CC-FIX-13Re — temporal-active predicate for GTFS-RT disruption
+ * records. A disruption with `activePeriod.start` in the past and
+ * `activePeriod.end` in the past has zero current impact; a disruption
+ * with `activePeriod.start` in the future has not yet begun. Either case
+ * MUST not bump stress. A disruption with no activePeriod, or with at
+ * least one window containing `now`, is conservatively treated as
+ * currently active.
+ *
+ * The activePeriod entries on opendata-client.js disruptions carry
+ * Unix-second timestamps (start / end). The argument `nowMs` is wall
+ * clock milliseconds — we divide by 1000 once and compare in seconds.
+ *
+ * @param {Object} disruption - Disruption record (with optional activePeriod array)
+ * @param {number} nowMs - Current wall clock time, milliseconds since epoch
+ * @returns {boolean} True when the disruption is currently active
+ */
+function disruptionIsCurrentlyActive(disruption, nowMs) {
+  if (!disruption || typeof disruption !== 'object') return false;
+  if (!Number.isFinite(nowMs)) return false;
+  const activePeriod = Array.isArray(disruption.activePeriod) ? disruption.activePeriod : null;
+  if (!activePeriod || activePeriod.length === 0) return true;
+  const nowSec = Math.floor(nowMs / 1000);
+  return activePeriod.some(p => {
+    if (!p || typeof p !== 'object') return false;
+    const startOk = p.start == null || Number(p.start) <= nowSec;
+    const endOk = p.end == null || Number(p.end) >= nowSec;
+    return startOk && endOk;
+  });
+}
+
+export { disruptionIsCurrentlyActive };
 export default LifestyleContext;

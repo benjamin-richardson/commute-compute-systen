@@ -30,6 +30,58 @@ function stripStation(name) {
   return name.replace(/\s+Station\s*$/i, '').trim();
 }
 
+/**
+ * v5.17.31 W32 — surface alighting stop in title.
+ *
+ * Picks the most-specific display destination for a leg title, preferring
+ * `leg.alightingStop?.name` over `leg.destinationName` when the alighting
+ * stop is more specific than a generic "City"/"CBD" fallback.
+ *
+ * RC: v5.17.30 admin DDP rendered "Route 58 → City" + "Frankston Line to
+ * City" — the alightingStop block (per v5.17.19 O2) carried the actual
+ * transfer point (e.g. "South Yarra Station", "Toorak Rd / Chapel St")
+ * but the title formatter never read it. Founder mandate (v5.17.31 cycle):
+ * "fully turnkey, for any user with any combination including alighting
+ * stops for transit legs" — user must KNOW where to alight, not just
+ * generic "City".
+ *
+ * Priority cascade:
+ *   1. alightingStop.name (when populated AND more specific than destinationName)
+ *   2. destinationName (current behaviour preserved)
+ *   3. fallback "City"
+ *
+ * "More specific" = alightingStop.name is NOT in {'City', 'CBD'} AND
+ * destinationName IS in {'City', 'CBD', null, undefined}. When both are
+ * specific (e.g. both = "Parliament"), defer to destinationName which is
+ * the post-FINAL-write-site canonical (preserves v5.17.20 P0a + v5.17.4
+ * AN reachability corrections).
+ *
+ * Generic by construction: works for any leg.type. No mode-specific
+ * hardcoding.
+ *
+ * See DEVELOPMENT-RULES s28.34-supersede3.
+ */
+function pickDisplayDestination(leg) {
+  // Read leg.alightingStop?.name (W32 source-of-truth for alighting display).
+  const _alightName = leg?.alightingStop?.name;
+  const _destName = leg?.destinationName;
+  // Generic = City / CBD / null / undefined — these are placeholder
+  // scrub fallbacks (P0a structural / reachability-corrected) that
+  // hide the actual alighting point.
+  const _isGenericName = (n) => (n === 'City' || n === 'CBD' || n == null);
+  // Promote alightingStop.name when it's specific and destinationName
+  // is generic (the P0a scrub case).
+  if (_alightName
+      && !_isGenericName(_alightName)
+      && _isGenericName(_destName)) {
+    return _alightName;
+  }
+  // v5.17.31 W32 — return falsy when no candidate so callers can fall
+  // through their existing `|| leg.destination?.name || 'City'` chain
+  // (preserves v5.17.21 Q0 destinationName-first priority cascade).
+  return _destName || null;
+}
+
 /** Extract a short name from a location object or address string. */
 function extractName(location) {
   if (!location) return null;
@@ -82,9 +134,27 @@ export function formatLegTitle(leg) {
       // has populated (from either live GTFS-RT this cycle or the KV-locked
       // preferredTrainLine from the last good detection). Fall back to the
       // explicit destination when no line name is known.
-      const destName = leg.destinationName || leg.destination?.name || 'City';
-      const line = leg.lineName || '';
-      return line ? `${line} to ${destName}` : `Train to ${destName}`;
+      //
+      // v5.11.1: Title cosmetic — strip trailing " Station" from the
+      // destination and append " Line" to the line name (idempotent — skip
+      // if already suffixed). Raw leg.destinationName is left untouched; the
+      // transform is display-only.
+      // v5.17.31 W32 — prefer alightingStop.name over destinationName when
+      // the latter is generic (City/CBD). Uses pickDisplayDestination helper.
+      const rawDest = pickDisplayDestination(leg) || leg.destination?.name || 'City';
+      const destName = stripStation(rawDest);
+      const rawLine = leg.lineName || '';
+      const line = rawLine && !/\sLine$/i.test(rawLine) ? `${rawLine} Line` : rawLine;
+      // v5.17.52 M2 — Use → arrow for visual consistency with tram pattern
+      // (`Route 58 → South Yarra Railway Station/Toorak Rd`). RC: founder
+      // cycle 21 turn explicitly noted alighting station should be in train
+      // leg titles. M1 (engine-side) now resolves the specific station name
+      // (e.g. "Flinders Street Station" via line-canonical CBD terminus
+      // fallback) instead of generic "City"; M2 makes the train title visual
+      // format consistent with tram so `Frankston Line → Flinders Street
+      // Station` reads as the founder's familiar arrow pattern. Same character
+      // budget; preserves prior `${line}` and `${destName}` token semantics.
+      return line ? `${line} → ${destName}` : `Train → ${destName}`;
     }
 
     case 'tram': {
@@ -92,16 +162,43 @@ export function formatLegTitle(leg) {
       // " Station". Trams stop at tram stops NEAR stations, not inside them.
       // Arrow indicator distinguishes "alight near" from "terminates at" —
       // the destination is the user's transfer point, not the tram terminus.
-      const rawDest = leg.destination?.name || leg.destinationName || 'City';
+      //
+      // v5.15.9 CC-FIX-9A-3: prefer the display-only composite
+      // `_multiServiceDisplayRoute` (e.g. "6/58+2") when the upstream
+      // multi-service title builder populated it. Fall back to the scalar
+      // canonical `routeNumber` when only one route serves the stop pair.
+      // The canonical identity field `routeNumber` is always a scalar
+      // (post-CC-FIX-9A-1); the composite lives on the display-only field.
+      //
+      // v5.17.21 Q0 (RC: v5.17.20 cycle 1 surfaced tram title bypass \u2014
+      // 30/30 tram-train samples shipped `Route 58 -> Hawksburn` despite
+      // the v5.17.20 P0a structural fallback correctly setting
+      // `alightingStop.name='City'` and `destinationName='City'`. The
+      // pre-v5.17.21 priority `leg.destination?.name || leg.destinationName`
+      // read the STALE nested object (which P0a didn't update) before
+      // the corrected scalar. Train at the train branch already used the
+      // correct priority `destinationName || destination?.name`. Q0 flips
+      // tram + bus to match. See DEVELOPMENT-RULES \u00a7s28.34-supersede2.
+      // v5.17.31 W32 \u2014 prefer alightingStop.name over destinationName when
+      // the latter is the generic "City"/"CBD" scrub from P0a structural
+      // fallback. Tram alighting is the transfer point (e.g. transfer-
+      // resolved "South Yarra Station" or named tram-stop "Toorak Rd /
+      // Chapel St"). User must KNOW where to alight.
+      const rawDest = pickDisplayDestination(leg) || leg.destination?.name || 'City';
       const destName = stripStation(rawDest);
-      const num = leg.routeNumber ? `Route ${leg.routeNumber}` : (leg.lineName || 'Tram');
+      const displayRoute = leg._multiServiceDisplayRoute ?? leg.routeNumber;
+      const num = displayRoute ? `Route ${displayRoute}` : (leg.lineName || 'Tram');
       return `${num} \u2192 ${destName}`;
     }
 
     case 'bus': {
-      const rawDest = leg.destination?.name || leg.destinationName || 'City';
+      // v5.15.9 CC-FIX-9A-3: same display/identity split as the tram case.
+      // v5.17.21 Q0: same priority flip as tram (destinationName first).
+      // v5.17.31 W32: same alighting-stop preference as tram + train.
+      const rawDest = pickDisplayDestination(leg) || leg.destination?.name || 'City';
       const destName = stripStation(rawDest);
-      const num = leg.routeNumber ? `Bus ${leg.routeNumber}` : 'Bus';
+      const displayRoute = leg._multiServiceDisplayRoute ?? leg.routeNumber;
+      const num = displayRoute ? `Bus ${displayRoute}` : 'Bus';
       return `${num} to ${destName}`;
     }
 

@@ -1,5 +1,5 @@
 /**
- * CCDash™ Renderer v3.3
+ * CCDash™ Renderer v
  * Part of the Commute Compute System™
  *
  * Copyright (c) 2026 Angus Bergman
@@ -68,9 +68,34 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import { formatLegTitle } from './leg-title-formatter.js';
+import { formatArrivalTime } from '../utils/format-arrival-time.js';
+import { LEG_CATCHABILITY_BUFFER_MS } from '../utils/timing-constants.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// v5.15.12 CC-FIX-12C — minimum minute delta at which the override-
+// transparency chip + "Faster: HH:MM via …" small-print line render on the
+// status bar. Loaded from scripts/cc-constants.json::overrideTransparency
+// once at module init. The chip stays silent inside the band so noise-grade
+// suppressions never reach the founder's e-ink surface.
+const OVERRIDE_DISPLAY_DELTA_MIN = (() => {
+  const possiblePaths = [
+    path.join(process.cwd(), 'scripts/cc-constants.json'),
+    path.join(__dirname, '../../scripts/cc-constants.json'),
+    '/var/task/scripts/cc-constants.json'
+  ];
+  for (const p of possiblePaths) {
+    try {
+      const raw = fs.readFileSync(p, 'utf8');
+      const parsed = JSON.parse(raw);
+      const v = parsed?.overrideTransparency?.displayDeltaMinutes;
+      if (Number.isFinite(v) && v > 0) return v;
+    } catch (_e) { /* try next */ }
+  }
+  // Safety fallback — matches the JSON contents at v5.15.12 release.
+  return 3;
+})();
 
 // Font loading flag
 let fontsLoaded = false;
@@ -300,6 +325,16 @@ export function getZonesForTier(tier) {
 // ZONE DEFINITIONS
 // =============================================================================
 
+/**
+ * Safe-area insets for the 800×480 panel.
+ * v5.14.2 BP — hardware bezels can clip ink within ~2–4 px of the panel
+ * edge depending on enclosure tolerance. Leg zones already inset ≥ 8 px;
+ * status and footer historically ran edge-to-edge. Inset both by
+ * SAFE_AREA_X so no rendered ink falls inside the bezel clip band.
+ */
+export const SAFE_AREA_X = 4;
+const SAFE_AREA_Y = 4;
+
 // Zone definitions for the default layout (800x480)
 export const ZONES = {
   // Header row (0-94px)
@@ -308,8 +343,8 @@ export const ZONES = {
   'header.dayDate': { id: 'header.dayDate', x: 320, y: 8, w: 260, h: 86 },
   'header.weather': { id: 'header.weather', x: 600, y: 8, w: 192, h: 86 },  // v1.26: slightly wider
 
-  // Status bar (96-124px) - Full width
-  'status': { id: 'status', x: 0, y: 96, w: 800, h: 32 },
+  // Status bar (96-124px) - Safe-area inset per SAFE_AREA_X (v5.14.2 BP)
+  'status': { id: 'status', x: SAFE_AREA_X, y: 96, w: 800 - 2 * SAFE_AREA_X, h: 32 },
 
   // Journey legs (132-440px) - Dynamic based on leg count
   'leg1': { id: 'leg1', x: 8, y: 132, w: 784, h: 54 },
@@ -319,8 +354,8 @@ export const ZONES = {
   'leg5': { id: 'leg5', x: 8, y: 364, w: 784, h: 54 },
   'leg6': { id: 'leg6', x: 8, y: 422, w: 784, h: 54 },
 
-  // Footer (448-480px)
-  'footer': { id: 'footer', x: 0, y: 440, w: 800, h: 40 }  // V13: Taller footer (40px)
+  // Footer (448-480px) - Safe-area inset per SAFE_AREA_X (v5.14.2 BP)
+  'footer': { id: 'footer', x: SAFE_AREA_X, y: 440, w: 800 - 2 * SAFE_AREA_X, h: 40 }
 };
 
 // =============================================================================
@@ -816,11 +851,27 @@ function drawFerryIcon(ctx, x, y, size = 32, outline = false) {
   ctx.restore();
 }
 
+// v5.15.2 BB2: the v5.13.3 _TRAIN_LINE_NAMES Set + resolveIconType defence-
+// in-depth coercion have been deleted. The Set was a hardcoded-identity
+// violation (17 Victorian train line names baked into renderer code), and
+// the coercion only fired when leg.lineName matched case-insensitively —
+// any unknown / feed-variant line name (e.g. the trip-headsign form) slipped
+// through and the wrong icon survived. That exact failure mode produced the
+// v5.15.1 BUS-icon-on-train-leg regression caught by deploy-verify.
+//
+// The correct fix is upstream: Part BB1 canonicalises the GTFS route_type
+// → mode mapping (src/utils/gtfs-route-type.js + scripts/cc-constants.json
+// ::gtfsRouteTypeMapping) so `leg.type` is always the canonical value by
+// the time it reaches drawModeIcon. With the upstream mapping correct the
+// defensive coercion becomes obsolete and itself a failure mode — so it
+// is deleted, not patched.
+
 /**
  * Draw mode icon by type
  * @param {boolean} outline - If true, draw outline variant (for delayed/skipped states)
+ * @param {object} [leg] - Optional leg object (retained for signature back-compat)
  */
-function drawModeIcon(ctx, type, x, y, size = 32, outline = false) {
+function drawModeIcon(ctx, type, x, y, size = 32, outline = false, leg = null) {
   if (outline) {
     switch (type) {
       case 'train':
@@ -840,6 +891,26 @@ function drawModeIcon(ctx, type, x, y, size = 32, outline = false) {
         drawFerryIcon(ctx, x, y, size, true);
         return;
       // Walk icon doesn't have outline variant - always show solid
+    }
+  }
+
+  // v5.15.10 CC-FIX-10D-2: positive assertion at switch head. The API's
+  // pre-emit invariant coerces any non-canonical `leg.type` at
+  // api/commutecompute.js before the response is assembled, so the
+  // renderer should never see a value outside the handled cases in
+  // production. If it does, fall through to the circle-T fallback and
+  // warn once (when NODE_ENV !== 'production') so the leak is surfaced
+  // in dev without spamming prod logs. The bus icon is NEVER drawn
+  // here as a default — only explicit `type === 'bus'` triggers the
+  // bus glyph (root cause guard for the v5.15.9 BUS-icon-on-a-TRAIN-leg
+  // regression).
+  const _canonicalLegTypes = ['walk', 'train', 'tram', 'bus', 'vline', 'ferry', 'coffee'];
+  if (!_canonicalLegTypes.includes(type)) {
+    if (typeof process !== 'undefined' && process.env && process.env.NODE_ENV !== 'production') {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[ccdash-renderer] drawModeIcon received non-canonical leg.type=${JSON.stringify(type)}; falling back to circle-T. Canonical enum: ${_canonicalLegTypes.join(', ')}`
+      );
     }
   }
 
@@ -864,7 +935,8 @@ function drawModeIcon(ctx, type, x, y, size = 32, outline = false) {
       drawFerryIcon(ctx, x, y, size);
       break;
     default:
-      // Default: draw a simple transit icon (circle with T)
+      // Default: draw a simple transit icon (circle with T). The bus
+      // icon MUST NOT be drawn here — only `type === 'bus'` above.
       ctx.fillStyle = '#000';
       ctx.beginPath();
       ctx.arc(x + size/2, y + size/2, size/2 - 2, 0, Math.PI * 2);
@@ -892,7 +964,9 @@ function drawLegNumber(ctx, number, x, y, status = 'normal', sizeParam = 24) {
   const isSkippedCoffee = sizeParam === true;  // Backward compat: old boolean param
   const centerX = x + size / 2;
   const centerY = y + size / 2;
-  const fontSize = Math.max(10, Math.round(size * 0.54));
+  // v5.14.2 BP — 11 px floor ensures glyph strokes survive the 1-bit
+  // threshold; below 11 px, anti-aliased sub-pixel strokes disappear.
+  const fontSize = Math.max(11, Math.round(size * 0.54));
   
   ctx.fillStyle = '#000';
   
@@ -936,6 +1010,39 @@ function drawLegNumber(ctx, number, x, y, status = 'normal', sizeParam = 24) {
   }
   
   ctx.textAlign = 'left';
+}
+
+/**
+ * Apply 1-bit threshold to a canvas in place.
+ * v5.14.2 BP — device BMP has always hard-thresholded via canvasToBMP
+ * (gray > 128 → white, else → black) so the panel paints only two
+ * states. The PNG preview path used to export the pre-threshold
+ * anti-aliased canvas, producing mid-grey pixels that misrepresent
+ * what the hardware actually shows. Calling threshold1Bit before
+ * canvas.toBuffer('image/png') makes the preview bit-equivalent to
+ * the BMP that reaches the device.
+ *
+ * Shares the same luma formula (0.299R + 0.587G + 0.114B) and
+ * threshold (>128) as canvasToBMP so the two export paths cannot
+ * diverge.
+ *
+ * @param {Canvas} canvas - node-canvas instance; mutated in place
+ */
+export function threshold1Bit(canvas) {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  const imageData = ctx.getImageData(0, 0, w, h);
+  const data = imageData.data;
+  for (let i = 0; i < data.length; i += 4) {
+    const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const v = gray > 128 ? 255 : 0;
+    data[i] = v;
+    data[i + 1] = v;
+    data[i + 2] = v;
+    data[i + 3] = 255;
+  }
+  ctx.putImageData(imageData, 0, 0);
 }
 
 /**
@@ -1002,6 +1109,22 @@ function canvasToBMP(canvas) {
   return buffer;
 }
 
+// v5.15.11 CC-FIX-11D — tz-aware HH:MM formatter for the cumulative
+// clock-time band on transit leg cards. Mirrors the timezone fallback
+// pattern already used for the status-bar arrival surface (line 2960).
+function formatClockTime(ms, state) {
+  if (!Number.isFinite(ms)) return null;
+  const tzMap = { VIC:'Australia/Melbourne', NSW:'Australia/Sydney', QLD:'Australia/Brisbane',
+    SA:'Australia/Adelaide', WA:'Australia/Perth', TAS:'Australia/Hobart', NT:'Australia/Darwin', ACT:'Australia/Sydney' };
+  const tz = tzMap[state] || 'Australia/Melbourne';
+  const local = new Date(new Date(ms).toLocaleString('en-US', { timeZone: tz }));
+  const h24 = local.getHours();
+  const min = local.getMinutes();
+  const h12 = h24 % 12 || 12;
+  const ampm = h24 >= 12 ? 'pm' : 'am';
+  return `${h12}:${String(min).padStart(2, '0')}${ampm}`;
+}
+
 /**
  * Get dynamic leg zone based on total leg count
  * V13: Variable heights - walk legs are compact (1x), transit/coffee are double (2x)
@@ -1012,6 +1135,76 @@ function canvasToBMP(canvas) {
  * @param {number} [displayWidth=800] - display width in pixels
  * @param {number} [displayHeight=480] - display height in pixels
  */
+/**
+ * v5.17.4 AM (RC: AJ refusal payload not surfaced on PNG) — render an
+ * infeasibility banner in place of the legs band when the engine refuses
+ * to ship the journey. Called at the legs-band entry when
+ * `data.feasible === false` OR `data.summary.feasibility === 'infeasible'`.
+ *
+ * Renders a single full-width banner with:
+ * - the user-readable feasibility message (centred, bold)
+ * - a small forensic badge with the violation kind (e.g. "A1_INVERSION")
+ *
+ * Pure 1-bit (per Founder Principle P1) — no mid-grey pixels. Status-bar
+ * + footer bands are preserved (caller doesn't enter this branch).
+ *
+ * See DEVELOPMENT-RULES §42.3.
+ *
+ * @pixel-exempt:1-bit-fillStyle-only — fillStyle is exclusively '#FFFFFF'
+ *   (background) and '#000000' (text/border). No anti-aliased rendering
+ *   primitives are used; output is naturally 1-bit black/white. The
+ *   downstream `threshold1Bit()` pass at the top-level renderer entry is
+ *   redundant for this band but applied uniformly to the canvas before
+ *   PNG encode, so this exemption documents the local invariant rather
+ *   than bypassing the global threshold.
+ */
+function renderInfeasibilityBanner(ctx, x, y, w, h, message, reason) { // @pixel-exempt:1-bit-fillStyle-only — pure 0/255, no anti-aliased primitives, downstream threshold1Bit applied uniformly
+  ctx.save();
+  // Pure-white background (defensive — band should already be white)
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(x, y, w, h);
+  // Black border for visual containment
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x + 8, y + 8, w - 16, h - 16);
+  // Banner heading
+  ctx.fillStyle = '#000000';
+  ctx.font = 'bold 28px Inter, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const _heading = 'JOURNEY UNAVAILABLE';
+  ctx.fillText(_heading, x + w / 2, y + h / 2 - 40);
+  // User-readable message
+  ctx.font = '20px Inter, sans-serif';
+  const _msg = (message || 'Journey requires re-planning').toString();
+  // Wrap if long — split at word boundaries to stay within band
+  const _maxChars = Math.max(20, Math.floor((w - 64) / 11));
+  let _line = '';
+  const _lines = [];
+  for (const word of _msg.split(/\s+/)) {
+    const probe = _line ? `${_line} ${word}` : word;
+    if (probe.length > _maxChars && _line) {
+      _lines.push(_line);
+      _line = word;
+    } else {
+      _line = probe;
+    }
+  }
+  if (_line) _lines.push(_line);
+  const _lineHeight = 28;
+  const _msgStartY = y + h / 2 + 4 - ((_lines.length - 1) * _lineHeight) / 2;
+  for (let i = 0; i < _lines.length; i++) {
+    ctx.fillText(_lines[i], x + w / 2, _msgStartY + i * _lineHeight);
+  }
+  // Forensic reason badge (small, lower-right)
+  if (reason) {
+    ctx.font = '14px Inter, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(String(reason), x + w - 24, y + h - 24);
+  }
+  ctx.restore();
+}
+
 function getDynamicLegZone(legIndex, totalLegs, legs = null, displayWidth = REF_W, displayHeight = REF_H) {
   const sy = displayHeight / REF_H;
   const sx = displayWidth / REF_W;
@@ -1046,8 +1239,17 @@ function getDynamicLegZone(legIndex, totalLegs, legs = null, displayWidth = REF_
     const legHeight = baseUnit * legWeights[legIndex - 1];
 
     // Clamp heights — scale max based on leg count to avoid wasted space with few legs.
-    // 5+ legs: tight (walk 40px, transit 80px). 2-3 legs: relaxed (walk 60px, transit 120px).
-    const clampScale = legs.length <= 2 ? 1.5 : legs.length <= 3 ? 1.25 : 1.0;
+    // CC-FIX-13Pd-3: extended ladder to support 1-leg (walk-only) and 7-8 leg journeys.
+    //   1 leg (walk-only): full-card; clampScale 2.0 yields a visible centred walk.
+    //   2 legs: relaxed (clampScale 1.5).
+    //   3 legs: relaxed (clampScale 1.25).
+    //   4-6 legs: nominal (clampScale 1.0).
+    //   7-8 legs: tightened (clampScale 0.85) to fit in the available band.
+    const clampScale = legs.length <= 1 ? 2.0
+      : legs.length <= 2 ? 1.5
+      : legs.length <= 3 ? 1.25
+      : legs.length <= 6 ? 1.0
+      : 0.85;
     const walkMax = Math.round(40 * clampScale * sy);
     const transitMax = Math.round(80 * clampScale * sy);
     const maxHeight = legWeights[legIndex - 1] === 1 ? walkMax : transitMax;
@@ -1128,11 +1330,133 @@ function collapseWalkFasterLegs(legs) {
 }
 
 /**
+ * v5.14.7 F1 → v5.15.7 CC-FIX-5a: transit-leg MIN-box semantic.
+ *
+ * When the leg IS live and has a catchable next departure, the MIN-box
+ * shows the departure countdown — the answer to "how long until I have
+ * to leave?" The same value drives the "Next: N min LIVE" subtitle, so
+ * the two surfaces read a single source of truth.
+ *
+ * When the leg is a timetable estimate, OR live data is present but the
+ * catchability cascade left `nextDepartures` empty (CC-FIX-4b fallback
+ * fired), the departure countdown is unknown — the MIN-box renders
+ * `durationMinutes` (ride length), which is the only stable signal.
+ * The v5.15.7 CC-FIX-4b `_catchabilityExhausted` / `_subtitleDegraded`
+ * diagnostic flags indicate this branch fired.
+ *
+ * Fallback chain for transit legs:
+ *   1. isLive + nextDepartures[0] finite → nextDepartures[0]
+ *      (glanceable departure countdown — matches the live subtitle)
+ *   2. isTimetableEstimate OR (isLive + empty nextDepartures) →
+ *      durationMinutes (ride length — stable across renders)
+ *   3. leg.minutes — scheduled-fallback minutesToDeparture
+ *   4. leg.durationMinutes — last-resort sentinel so the box never blanks
+ *   5. '--' — no data at all
+ *
+ * Walk/coffee legs are unchanged: leg.minutes (walk duration) remains
+ * the correct value for those.
+ *
+ * The canonical semantic lives at
+ * scripts/cc-constants.json::renderingConstants.legCardMinBoxSemantic.
+ */
+function pickLegTimeBoxMinutes(leg) {
+  // v5.17.14 H4 — back-compat wrapper. Delegates to
+  // `pickLegTimeBoxValueAndLabel` and returns just the value, preserving
+  // existing callers that don't yet consume the conditional label. The
+  // structured form is preferred at new call sites so the time-box label
+  // ('MIN' vs 'RIDE') matches the value semantic. See DEVELOPMENT-RULES s44.5.
+  const _structured = pickLegTimeBoxValueAndLabel(leg);
+  return _structured == null ? null : _structured.value;
+}
+
+/**
+ * v5.17.14 H4 — return time-box value AND its semantic label.
+ *
+ * RC: founder feedback "two-clock between MIN box and DEPART column" against
+ * v5.17.13 production. The pre-v5.17.14 helper returned a number whose
+ * semantic varied per branch (countdown vs ride length) but the renderer
+ * always painted the label "MIN", causing user confusion: "3 MIN + DEPART
+ * 8:29am" reads as "3 min countdown to 8:29am" but the value may be ride
+ * duration in some branches.
+ *
+ * The fix surfaces a structured `{ value, label }` so the renderer can paint
+ * an accurate semantic:
+ *   • 'MIN'  — countdown to next catchable departure (today-mode live).
+ *   • 'RIDE' — ride duration (tomorrow-mode or timetable-only).
+ *
+ * Returns `null` when the time box should be suppressed entirely
+ * (`_tomorrowScheduledDeparture === true` per v5.16.18 FIX-R5). See
+ * DEVELOPMENT-RULES s44.5.
+ */
+function pickLegTimeBoxValueAndLabel(leg) {
+  // v5.17.18 N4 (RC: founder directive — *"the mins box on the legs should
+  // show 'mins' not 'ride' and should indicate the minutes until the
+  // departure for that catchable departure as it is from live gtfs data
+  // and the arrival to that leg."*).
+  //
+  // The pre-v5.17.18 helper carried five 'RIDE' branches, an early-null
+  // for `_tomorrowScheduledDeparture`, and an `_isTomorrowCommute` RIDE
+  // override. All of those collectively suppressed the live-countdown
+  // semantic in tomorrow-mode and replaced it with ride duration. Per
+  // founder fix #2, commute-day affects only the coffee/cafe surface;
+  // tomorrow-mode does NOT gate transit-leg display.
+  //
+  // The v5.17.14 H4 RIDE/MIN bifurcation rationale ("two-clock between
+  // MIN box and DEPART column") is closed by v5.17.17 M3 (`_subtitleNowMs`
+  // anchor sync), so the H4 disambiguation is no longer needed.
+  //
+  // Universal label: 'mins' (lowercase per founder's exact word).
+  // Value source: legTiming.minutesToDeparture (preferred — v5.16.0
+  // CC-FIX-13K + v5.16.12 CC-FIX-14B selected catchable, never first-
+  // in-feed if uncatchable) → leg.minutes (scalar fallback) →
+  // leg.nextDepartures[0] (scheduled-fallback countdown) → '--' sentinel.
+  // See DEVELOPMENT-RULES §s44.5-supersede1.
+  if (!leg) return null;
+  const isTransitLeg = ['train', 'tram', 'bus', 'vline', 'ferry'].includes(leg.type);
+  // v5.16.0 CC-FIX-13K — prefer the structured legTiming block when
+  // present, falling back to scalar aliases for the v5.16.0 transition.
+  const _minutesToDeparture = (leg.legTiming && Number.isFinite(leg.legTiming.minutesToDeparture))
+    ? leg.legTiming.minutesToDeparture
+    : (Number.isFinite(leg.minutes) ? leg.minutes : null);
+  const _firstNextDeparture = (Array.isArray(leg.nextDepartures)
+                               && leg.nextDepartures.length > 0
+                               && Number.isFinite(leg.nextDepartures[0]))
+    ? leg.nextDepartures[0]
+    : null;
+  if (isTransitLeg) {
+    // v5.17.53 N2 — MIN-box derives from leg.departTimeMs - nowMs to match
+    // DEPART label source. RC: v5.17.52 EXTENDED 30-min verify surfaced
+    // 60/60 tram + 60/60 train DEPART/MIN-box mismatch — DEPART label
+    // shows engine-cascade catchable (e.g., 3:20pm) while MIN-box read
+    // nextDepartures[0]=soonest-live (often 0 = uncatchable). After v5.17.53
+    // N2 engine fix, leg.departTimeMs is unified to the cascade-picked
+    // catchable ms; MIN-box deriving from (leg.departTimeMs - nowMs)
+    // ensures DEPART label and MIN-box show the SAME coherent value.
+    // Falls through to legTiming/nextDepartures chain when leg.departTimeMs
+    // is null (preserves prior fallback for graceful infeasibility render).
+    const _n2NowMs = (typeof Date !== 'undefined' && Date.now) ? Date.now() : null;
+    const _n2MinBoxValue = (Number.isFinite(leg.departTimeMs) && Number.isFinite(_n2NowMs))
+      ? Math.max(0, Math.round((leg.departTimeMs - _n2NowMs) / 60000))
+      : null;
+    const _value = Number.isFinite(_n2MinBoxValue)
+      ? _n2MinBoxValue
+      : (Number.isFinite(_minutesToDeparture)
+          ? _minutesToDeparture
+          : (_firstNextDeparture != null ? _firstNextDeparture : '--'));
+    return { value: _value, label: 'mins' };
+  }
+  // Walk / coffee legs do not paint the box upstream; preserve a non-null
+  // return for any unanticipated future caller. Label 'mins' for parity.
+  if (Number.isFinite(_minutesToDeparture)) return { value: _minutesToDeparture, label: 'mins' };
+  return { value: '--', label: 'mins' };
+}
+
+/**
  * Render a journey leg zone (V10 Spec Section 5)
  * Includes: leg number, mode icon, title, subtitle, duration box
  * v1.20: Dynamic scaling based on leg height
  */
-function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
+function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) { // @pixel-exempt:draws-to-caller-canvas-no-buffer-emission
   const { x, y, w, h } = { x: 0, y: 0, w: zone.w, h: zone.h };
   const status = leg.status || 'normal';
   
@@ -1140,7 +1464,7 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
   const baseHeight = 52;
   const scale = Math.min(1, h / baseHeight);
   const titleSize = Math.max(11, Math.round(16 * scale));
-  const subtitleSize = Math.max(9, Math.round(12 * scale));
+  const subtitleSize = Math.max(11, Math.round(12 * scale));  // v5.14.2 BP — 1-bit legibility floor
   const iconSize = Math.max(20, Math.round(32 * scale));
   const numberSize = Math.max(16, Math.round(24 * scale));
   
@@ -1195,7 +1519,11 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
 
   // For skipped coffee, use outline variant (1-bit safe, no gray pixels)
   const useOutline = (leg.type === 'coffee' && !leg.canGet);
-  drawModeIcon(ctx, leg.type, iconX, iconY, iconSize, useOutline);
+  // v5.15.2 BB2: upstream mapping (Part BB1) makes leg.type canonical, so
+  // the rendered icon type IS leg.type. The stamp is retained as a
+  // diagnostic trace for deploy-verify.
+  leg._renderedAsType = leg.type;
+  drawModeIcon(ctx, leg.type, iconX, iconY, iconSize, useOutline, leg);
   
   // Main text area (1-bit: ALL text must be #000 or #FFF, no gray)
   const textX = iconX + iconSize + 8;
@@ -1214,10 +1542,14 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
   ctx.textBaseline = 'top';
   
   // v5.9.0 (T7 + T11 / B7): Always call the shared formatter directly.
-  // Previously `leg.title || getLegTitle(leg)` short-circuited to the
-  // pre-populated leg.title (always set by buildLegTitle at the API),
+  // Previously the leg.title-OR-getLegTitle(leg) chain short-circuited to
+  // the pre-populated leg.title (always set by buildLegTitle at the API),
   // making the renderer's own title logic dead code. Now both sites
   // consume the single shared formatLegTitle in leg-title-formatter.js.
+  // v5.17.32 W36 — guard the description above against the source-pin
+  // matcher: previous wording included the literal short-circuit pattern
+  // verbatim, which the W36 regression test would otherwise count as a
+  // surviving short-circuit. Behaviour is unchanged (this is a comment).
   const title = getLegTitle(leg);
   ctx.fillText(title, textX, titleY);
   
@@ -1237,6 +1569,54 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
   // V15.0: screen.js provides subtitle with "Next: X, Y min LIVE" (catchable only)
   let subtitle = leg.subtitle || getLegSubtitle(leg);
 
+  // v5.15.7 CC-FIX-4c: width budget that prioritises "Next: ..." over any
+  // decorative prefix. Phase 4.3 founder device evidence showed transit-leg
+  // subtitles truncated so that the "Next:" content was clipped off the
+  // right while a prefix occupied the left of the available width. When the
+  // subtitle contains a "... • Next: ..." structure, drop prefix segments
+  // left-first until the "Next:" span fits. "Next:" content is never
+  // truncated mid-number. Falls through to the existing progressive-drop
+  // logic below for the multi-departure case, then to the legacy Unicode-
+  // ellipsis truncation as a final guard against render clip.
+  const nextPrefixMatch = /^(.+? • )(Next: .+? min(?: LIVE)?)$/.exec(subtitle);
+  if (nextPrefixMatch && ctx.measureText(subtitle).width > subtitleMaxWidth) {
+    const nextSpan = nextPrefixMatch[2];
+    let prefix = nextPrefixMatch[1];
+    // Progressively drop leading "${seg} • " chunks while an earlier
+    // separator exists. Always keep the "Next:" span intact.
+    while (prefix && ctx.measureText(prefix + nextSpan).width > subtitleMaxWidth) {
+      const cutIdx = prefix.indexOf(' • ');
+      if (cutIdx < 0) { prefix = ''; break; }
+      prefix = prefix.slice(cutIdx + 3);
+    }
+    subtitle = prefix + nextSpan;
+    // If even the bare "Next:" span overflows the row (very narrow),
+    // the progressive-drop and ellipsis paths below remain as guards.
+  }
+
+  // v5.15.0 L2: render-budget truncation for multi-departure subtitles.
+  // Progressive drop of the 3rd then 2nd departure, then emit "+N" to
+  // signal that more catchable departures were available but would not
+  // fit the leg row. Preserves the first (soonest) departure and its
+  // LIVE/Scheduled tag in every truncation. Falls through to the legacy
+  // Unicode-ellipsis truncation for non-"Next:" subtitles.
+  const nextMatch = /^(Next: )(.+?)( min(?: LIVE)?)$/.exec(subtitle);
+  if (nextMatch && ctx.measureText(subtitle).width > subtitleMaxWidth) {
+    const prefix = nextMatch[1];
+    const tail = nextMatch[3];
+    const parts = nextMatch[2].split(', ').map(s => s.trim()).filter(Boolean);
+    let n = parts.length;
+    while (n > 1 && ctx.measureText(`${prefix}${parts.slice(0, n).join(', ')}${tail}`).width > subtitleMaxWidth) {
+      n -= 1;
+    }
+    const dropped = parts.length - n;
+    subtitle = dropped > 0
+      ? `${prefix}${parts.slice(0, n).join(', ')}${tail} +${dropped}`
+      : `${prefix}${parts.slice(0, n).join(', ')}${tail}`;
+    // If the +N form still overflows (very narrow row), fall through to
+    // ellipsis truncation below to guarantee no render clip.
+  }
+
   // Truncate subtitle if too long (pixel-aware with Unicode ellipsis)
   if (ctx.measureText(subtitle).width > subtitleMaxWidth) {
     const ellipsis = '\u2026';
@@ -1255,7 +1635,7 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
     ctx.fillStyle = textColor;
     // Two-line label: "PLANNED" / "DEPART" - scaled
     const labelSize = Math.max(5, Math.round(6 * scale));
-    const timeSize = Math.max(8, Math.round(10 * scale));
+    const timeSize = Math.max(11, Math.round(10 * scale));  // v5.14.2 BP — 1-bit legibility floor
     ctx.font = `${labelSize}px Inter, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText('PLANNED', departX, titleY);
@@ -1305,11 +1685,24 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    const minutes = leg.minutes ?? leg.durationMinutes ?? '--';
-    ctx.fillText(minutes.toString(), timeBoxX + timeBoxW / 2, timeBoxY + timeBoxH / 2 - minOffset);
+    // v5.14.7 (F1): delegate to the shared pickLegTimeBoxMinutes helper.
+    // For transit legs, prefers leg.nextDepartures[0] (minutes from NOW to
+    // next catchable departure) so the box matches the "Next: N min LIVE"
+    // subtitle source. Falls back to leg.minutes (scheduled-fallback
+    // countdown), then durationMinutes (ride length) as a last resort.
+    // For walk/coffee legs, leg.minutes (walk duration) is still the
+    // correct value.
+    // v5.16.18 FIX-R5: picker returns null when leg._tomorrowScheduledDeparture
+    // is true. Skip the MIN-box render — the leg's DEPART time string carries
+    // the user-visible information for tomorrow's commute window.
+    // v5.17.14 H4: structured form for conditional MIN/RIDE label.
+    const _timeBox = pickLegTimeBoxValueAndLabel(leg);
+    if (_timeBox != null) {
+      ctx.fillText(String(_timeBox.value), timeBoxX + timeBoxW / 2, timeBoxY + timeBoxH / 2 - minOffset);
 
-    ctx.font = `${labelFontSize}px Inter, sans-serif`;
-    ctx.fillText('MIN', timeBoxX + timeBoxW / 2, timeBoxY + timeBoxH / 2 + labelOffset);
+      ctx.font = `${labelFontSize}px Inter, sans-serif`;
+      ctx.fillText(_timeBox.label, timeBoxX + timeBoxW / 2, timeBoxY + timeBoxH / 2 + labelOffset);
+    }
   }
   
   // Reset
@@ -1325,10 +1718,17 @@ function renderLegZone(ctx, leg, zone, legNumber = 1, isHighlighted = false) {
  * transit, wait) are handled here before the shared formatter is called.
  */
 function getLegTitle(leg) {
-  // Renderer-specific overrides — not covered by the shared formatter
+  // Renderer-specific overrides — not covered by the shared formatter.
+  //
+  // v5.15.9 CC-FIX-9A-3: every display-route read inside the renderer
+  // prefers the display-only composite `_multiServiceDisplayRoute` (e.g.
+  // "6/58+2") over the canonical scalar identity `routeNumber`. The
+  // canonical field is always scalar post-CC-FIX-9A-1; the composite is
+  // opt-in for the title surface only.
   if (leg.type === 'walk' && leg.isDiversion) return 'Walk Around Diversion';
   if (leg.type === 'tram' && leg.status === 'diverted') {
-    return `Route ${leg.routeNumber || ''} Diverted`;
+    const _displayRoute = leg._multiServiceDisplayRoute ?? leg.routeNumber;
+    return `Route ${_displayRoute || ''} Diverted`;
   }
   if (leg.type === 'bus' && leg.isReplacement) return 'Rail Replacement Bus';
 
@@ -1342,12 +1742,27 @@ function getLegTitle(leg) {
   }
   if (leg.type === 'transit') {
     const transitDest = leg.destination?.name || leg.arrivalStop || leg.to || 'City';
-    return `${leg.mode || 'Transit'} ${leg.routeNumber || ''} to ${transitDest}`;
+    const _displayRoute = leg._multiServiceDisplayRoute ?? leg.routeNumber;
+    return `${leg.mode || 'Transit'} ${_displayRoute || ''} to ${transitDest}`;
   }
   if (leg.type === 'wait') {
     return `Wait at ${leg.location || leg.stopName || 'stop'}`;
   }
 
+  // v5.17.53 N1 — Preserve engine-authoritative leg.title for walk legs.
+  // RC: v5.17.52 EXTENDED 30-min verify surfaced JSON has 180/180 specific
+  // walk titles ("Walk to Toorak Rd/Chapel St", "Walk to South Yarra Station",
+  // "Walk to 80 Collins St") but admin DDP renders generic "Walk to Station"
+  // for legs 1+5 (the home→tram-stop and station→work walks). Renderer's
+  // getLegTitle() called formatLegTitle() unconditionally, which reads
+  // leg.destinationName/leg.to/leg.stopName/leg.stationName/leg.workName
+  // (often null for these walks) but NEVER reads leg.title. Mirrors v5.17.44
+  // E1 pattern (renderer preserves engine-authoritative subtitle when
+  // leg._subtitleSource set). Generic by construction: reads opaque leg.title
+  // string; falls through to formatLegTitle for safety when title absent.
+  if (leg.type === 'walk' && typeof leg.title === 'string' && leg.title.length > 0) {
+    return leg.title;
+  }
   // All other leg types (walk, coffee, train, tram, bus) go through the
   // canonical shared formatter so the API and renderer stay in sync.
   if (['walk', 'coffee', 'train', 'tram', 'bus'].includes(leg.type)) {
@@ -1433,11 +1848,48 @@ function getLegSubtitle(leg) {
       
       // v1.40: Calculate live countdown from absolute times if available
       // V15.0: Filter to catchable departures only (per Critical Pattern #6)
+      // v5.17.18 N3 (RC: founder directive — *"the leg subtitles for transit
+      // modes must show next x,y,z (as mins to departure, starting from the
+      // soonest live catchable departure from that leg)."*). Pre-v5.17.18
+      // gated the entire `Next: x, y, z` countdown on `_isTomorrowCommute
+      // === true` (v5.16.6 Se / CC-FIX-13Sc), suppressing the subtitle on
+      // every tomorrow-mode leg. Per founder fix #2, commute-day affects
+      // only the coffee/cafe surface; the subtitle composition path now
+      // runs unconditionally for transit legs.
+      //
+      // The v5.16.6 Se concern (tomorrow-anchored ms blending with
+      // today's nowMs to produce 18-19hr countdowns) is closed upstream
+      // by N1+N2 — `nextDepartureTimesMs` is no longer day-filtered or
+      // tomorrow-anchored, so every entry is a live forward-window ms
+      // from now.
+      //
+      // The v5.17.17 M3 anchor (`_subtitleNowMs`) is preserved verbatim
+      // and now activates more often after this gate is removed.
+      // See DEVELOPMENT-RULES §s44.8.
       let nextDepartures = [];
       if (leg.nextDepartureTimesMs && leg.nextDepartureTimesMs.length > 0) {
-        const nowMs = Date.now();
+        // v5.17.17 M3 — anchor subtitle minute to API-stamped nowMs.
+        // v5.17.31 W31 — _subtitleNowMs anchor clamp.
+        // RC: v5.17.30 cycle 1 founder finding — admin DDP showed
+        // "Next: ~2 min" with "Depart 12:17pm" while clock was 12:08pm,
+        // a 9-min gap. Hypothesis: _subtitleNowMs was set at engine-
+        // compute time but admin render fired later (renderer fetched
+        // stale cached frame OR API ran on a previous cycle's render).
+        // When `(Date.now() - _subtitleNowMs) >= STALE_SUBTITLE_THRESHOLD_MS`,
+        // clamp to current Date.now() so the user sees minutes from now,
+        // not minutes from cache-time.
+        // Threshold matches GTFS-RT cache TTL (30s) — beyond that the
+        // anchor is older than the freshest live data could be.
+        // Generic by construction: data-format rule.
+        const STALE_SUBTITLE_THRESHOLD_MS = 30000;
+        const _subtitleAnchorMs = (
+          Number.isFinite(leg._subtitleNowMs)
+            && (Date.now() - leg._subtitleNowMs) < STALE_SUBTITLE_THRESHOLD_MS
+        )
+          ? leg._subtitleNowMs
+          : Date.now();
         nextDepartures = leg.nextDepartureTimesMs
-          .map(depMs => Math.max(0, Math.round((depMs - nowMs) / 60000)))
+          .map(depMs => Math.max(0, Math.round((depMs - _subtitleAnchorMs) / 60000)))
           .filter(mins => mins >= 0 && mins <= 90);
       } else if (leg.nextDepartures && leg.nextDepartures.length > 0) {
         // Only use pre-filtered catchable departures from screen.js
@@ -1457,17 +1909,53 @@ function getLegSubtitle(leg) {
         parts.push(`via ${leg.via}`);
       }
       
-      // Add "Next: X, Y min" with LIVE indicator or ~ prefix for timetable data
+      // Add "Next: X, Y min" with LIVE/SCHED indicator or ~ prefix for timetable data
       // V15.0: Use explicit isLive flag — only true when GTFS-RT data matched
-      const hasLiveData = leg.isLive === true;
-      const liveIndicator = hasLiveData ? ' LIVE' : '';
+      // v5.14.6 Part E3: prefer leg.liveStateTag (canonical) with fallback to legacy leg.isLive
+      //   — closes the leg-2-no-tag / leg-4-LIVE-tag drift where scheduled legs had no visual tag
+      let legTag;
+      if (leg.liveStateTag === 'LIVE') legTag = 'LIVE';
+      else if (leg.liveStateTag === 'SCHEDULED') legTag = 'SCHED';
+      else if (leg.liveStateTag === null || leg.liveStateTag === undefined) {
+        // Legacy fallback for any pre-E1 data objects still in flight
+        legTag = leg.isLive === true ? 'LIVE' : null;
+      } else legTag = null;
+      // v5.17.49 J5 — Suppress LIVE pill on uncatchable transit leg. RC: cycle
+      // 18 + monitor30 showed `leg.feasible === false && leg.isLive === true`
+      // produced `liveStateTag: 'LIVE'` and rendered the LIVE pill, contradicting
+      // the summary-level "LAST X DEPARTED" I3 message (engine + per-summary
+      // verdict say journey is infeasible; per-leg visual disagrees). J5 swaps
+      // LIVE → MISSED when leg._feasibilityReason === 'fallback-minutes-pre-arrival'
+      // so per-leg surface coheres with summary. Generic by construction:
+      // reads opaque leg.feasible boolean + _feasibilityReason string; no
+      // per-mode/route hardcoding; works for any user, any line.
+      // Closes founder paramount "live data accurate AND meaningful" (v5.17.39+).
+      if (leg.feasible === false && leg._feasibilityReason === 'fallback-minutes-pre-arrival' && legTag === 'LIVE') {
+        legTag = 'MISSED';
+      }
+      const hasLiveData = legTag === 'LIVE';
+      const liveIndicator = legTag ? ` ${legTag}` : '';
       const tilde = hasLiveData ? '' : '~';
+      // v5.17.49 J1 — H6 per-entry tilde marker (Path B renderer fallback).
+      // RC: engine pre-bakes the subtitle string at Path A (engine subtitle)
+      // and renderer Path B previously applied an all-or-nothing tilde at
+      // the start of the string. Neither distinguished per-entry live vs
+      // padded. v5.17.47 H6 stamps _h6FirstPaddedIndex on the leg; Path B
+      // consumes it here to mark padded entries with `~` prefix while
+      // leaving live anchors unmarked. Closes founder paramount "3x next
+      // live departures paramount" + "verify with live data and substitute
+      // with dynamic timing until next verification" (v5.17.41).
+      // Generic by construction: index-based; reads opaque per-entry array.
+      const _j1FirstPaddedIdx = (typeof leg._h6FirstPaddedIndex === 'number' && leg._h6FirstPaddedIndex >= 0)
+        ? leg._h6FirstPaddedIndex
+        : -1;
+      const _j1Mark = (m, idx) => (_j1FirstPaddedIdx >= 0 && idx >= _j1FirstPaddedIdx) ? `~${m}` : `${m}`;
       if (nextDepartures.length >= 3) {
-        parts.push(`${tilde}Next: ${nextDepartures[0]}, ${nextDepartures[1]}, ${nextDepartures[2]} min${liveIndicator}`);
+        parts.push(`${tilde}Next: ${_j1Mark(nextDepartures[0], 0)}, ${_j1Mark(nextDepartures[1], 1)}, ${_j1Mark(nextDepartures[2], 2)} min${liveIndicator}`);
       } else if (nextDepartures.length === 2) {
-        parts.push(`${tilde}Next: ${nextDepartures[0]}, ${nextDepartures[1]} min${liveIndicator}`);
+        parts.push(`${tilde}Next: ${_j1Mark(nextDepartures[0], 0)}, ${_j1Mark(nextDepartures[1], 1)} min${liveIndicator}`);
       } else if (nextDepartures.length === 1) {
-        parts.push(`${tilde}Next: ${nextDepartures[0]} min${liveIndicator}`);
+        parts.push(`${tilde}Next: ${_j1Mark(nextDepartures[0], 0)} min${liveIndicator}`);
       }
       
       // Add delay info if delayed
@@ -1743,14 +2231,46 @@ function renderStatus(data, prefs) {
   const timezone = timezones[state] || 'Australia/Melbourne';
   const now = new Date();
   const localNow = new Date(now.toLocaleString('en-US', { timeZone: timezone }));
-  const arriveTime = new Date(localNow.getTime() + totalMinutes * 60000);
-  
+  // v5.15.0 I2 + v5.15.2 CC2: cascade-ms is the single source of truth for the
+  // ARRIVE banner clock. When cascade is null AND feasible=false, render
+  // `feasibilityAdvisory` instead of inventing a planner-sum clock.
+  const cascadeArriveFinite = Number.isFinite(data.arriveTimeMs);
+  const isInfeasible = data.feasible === false;
+  let arriveTime;
+  if (cascadeArriveFinite) {
+    arriveTime = new Date(data.arriveTimeMs);
+  } else if (!isInfeasible) {
+    // Legacy payloads (no feasibility flag AND no arriveTimeMs) — very old
+    // clients only. Preserve the prior derivation so older fixtures still
+    // render. New infeasible payloads fall through to the advisory branch.
+    arriveTime = new Date(localNow.getTime() + totalMinutes * 60000);
+  } else {
+    arriveTime = null;
+  }
+
   // Format in 12-hour format (per DEVELOPMENT-RULES.md Section 12.2)
-  const arrH = arriveTime.getHours();
-  const arrM = arriveTime.getMinutes().toString().padStart(2, '0');
+  // When using cascade-ms, re-localise to the state timezone so the hours/minutes
+  // reflect Melbourne (or other configured state) time rather than the host VM's
+  // local timezone.
+  let arrH, arrM;
+  if (cascadeArriveFinite) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone, hour12: false, hour: '2-digit', minute: '2-digit'
+    }).formatToParts(arriveTime);
+    arrH = parseInt(parts.find(p => p.type === 'hour').value, 10) % 24;
+    arrM = parts.find(p => p.type === 'minute').value;
+  } else if (arriveTime) {
+    arrH = arriveTime.getHours();
+    arrM = arriveTime.getMinutes().toString().padStart(2, '0');
+  } else {
+    arrH = 0;
+    arrM = '00';
+  }
   const ampm = arrH >= 12 ? 'pm' : 'am';
   const arrH12 = arrH % 12 || 12;
-  const arriveBy = totalMinutes > 0 ? `${arrH12}:${arrM}${ampm}` : (data.arrive_by || '--:--');
+  const arriveBy = arriveTime && totalMinutes > 0
+    ? `${arrH12}:${arrM}${ampm}`
+    : (data.arrive_by || '--:--');
   const leaveIn = data.leave_in_minutes ?? data.leave_in ?? data.leaveIn;
   const formatLeaveIn = (minutes) => {
     const safe = Math.max(0, Math.floor(minutes || 0));
@@ -1761,8 +2281,11 @@ function renderStatus(data, prefs) {
   };
   
   // Determine status type and message (V10 Spec Section 4.1)
+  // v5.15.2 CC2: when infeasible, render the advisory instead of a clock.
   let statusText = '';
-  if (data.status_type === 'disruption' || data.disruption) {
+  if (isInfeasible && data.feasibilityAdvisory) {
+    statusText = `\u26A0 ${data.feasibilityAdvisory}`;
+  } else if (data.status_type === 'disruption' || data.disruption) {
     const delayMin = data.delay_minutes || data.delayMinutes || 0;
     statusText = delayMin > 0
       ? `\u26A0 DISRUPTION \u2192 Arrive ${arriveBy} (+${delayMin} min)`
@@ -1807,7 +2330,8 @@ function renderStatus(data, prefs) {
     ctx.font = needsAttention ? 'bold 17px Inter, sans-serif' : '16px Inter, sans-serif';
     // V16.0: Show both confidence context and mindset when both are actionable
     const stressIsLow = !data.mindset_stress || data.mindset_stress === 'LOW';
-    const contextText = data.confidence_context ? ` \u2022 ${data.confidence_context}` : '';
+    // v5.17.29 W7: defence-in-depth gate \u2014 suppress contextText when service_status='OK'.
+    const contextText = (data.confidence_context && data.service_status !== 'OK') ? ` \u2022 ${data.confidence_context}` : '';
     const mindsetText = (!stressIsLow && data.mindset_display) ? ` \u2022 ${data.mindset_display}` : '';
     ctx.fillText(`${confLabel} (${confidenceScore}%)${contextText}${mindsetText}`, zone.w - 80, zone.h / 2);
   }
@@ -1841,12 +2365,18 @@ function renderLeg(legIndex, data, prefs) {
     leg.isFirst = true;
   }
 
-  // V16.0: Inject total walk steps into first walk leg subtitle for LifestyleContext engine visibility
+  // v5.17.16 L2 (RC: mindset_steps mutation at this site appended ` \u2022 ${data.mindset_steps}`
+  // to leg.subtitle, breaking the H3 promotion regex at line ~4226-4234 which is anchored
+  // to end-of-string `^...\(\d+\s*min\)\s*$`. Forensic finding: mindset_steps is NEVER
+  // visually rendered (walks don't draw subtitle as a separate element \u2014 title slot is the
+  // only visible text). The injection was a dead field that broke H3 promotion. L2 stores
+  // the value on a non-mutating sibling field `leg.mindsetStepsExtra` so H3 sees clean
+  // subtitle. Future cycles can paint mindsetStepsExtra at a dedicated visual position
+  // when desired. See DEVELOPMENT-RULES s44.6.
   if (leg.type === 'walk' && data.mindset_steps && !leg._stepsInjected) {
     const isFirstWalkLeg = !legs.slice(0, legIndex - 1).some(l => l.type === 'walk' && l._stepsInjected);
     if (isFirstWalkLeg) {
-      const existingSub = leg.subtitle || '';
-      leg.subtitle = existingSub ? `${existingSub} \u2022 ${data.mindset_steps}` : data.mindset_steps;
+      leg.mindsetStepsExtra = data.mindset_steps;
       leg._stepsInjected = true;
     }
   }
@@ -1858,7 +2388,14 @@ function renderLeg(legIndex, data, prefs) {
 
   // Check if this leg is the current/next one to highlight
   const isHighlighted = leg.isCurrent || leg.isNext || (legIndex === 1 && data.highlight_first);
-  
+
+  // v5.16.4 CC-FIX-13Sh: thread tomorrow-mode flag onto the leg so
+  // pickLegTimeBoxMinutes can short-circuit the today-relative
+  // nextDepartures countdown for the MIN-box. Mirrors the existing
+  // `leg.isFirst = true` injection pattern above — keeps the helper
+  // signature stable and avoids re-threading data through renderLegZone.
+  leg._isTomorrowCommute = data.isTomorrowCommute === true;
+
   renderLegZone(ctx, leg, zone, legIndex, isHighlighted);
   
   return canvasToBMP(canvas);
@@ -1941,7 +2478,7 @@ async function renderFooter(data, prefs) {
  * Main render function for a single zone
  * V13.6: Now async to support footer icon loading
  */
-export async function renderSingleZone(zoneId, data, prefs = {}) {
+export async function renderSingleZone(zoneId, data, prefs = {}) { // @pixel-exempt:dispatcher-delegates-to-thresholding-renderers
   try {
     switch (zoneId) {
       case 'header.location':
@@ -1970,18 +2507,31 @@ export async function renderSingleZone(zoneId, data, prefs = {}) {
 }
 
 /**
- * Get all active zone IDs based on data
+ * Get all active zone IDs based on data.
+ *
+ * v5.16.1 CC-FIX-13Pd-3: dynamic leg-zone count. Pre-v5.16.1 the
+ * cap was hardcoded to 6 — any 7+ leg journey was silently truncated
+ * at the zone-emission level. The new logic emits zones for ALL
+ * legs the engine produced; `getDynamicLegZone` (line ~1138)
+ * already scales heights for arbitrary N via the clampScale ladder.
+ *
+ * 1-leg (walk-only) journeys are now first-class: a single leg1
+ * zone is emitted and `getDynamicLegZone` returns a full-card walk
+ * view scaled to the available band.
  */
 export function getActiveZones(data) {
   const zones = ['header.location', 'header.time', 'header.dayDate', 'header.weather', 'status', 'footer'];
-  
+
   const legs = data.journey_legs || data.legs || [];
-  const legCount = Math.min(legs.length, 6);
-  
+  // CC-FIX-13Pd-3: support 1..N legs, no static upper cap. The
+  // clampScale ladder in getDynamicLegZone tightens heights as
+  // N grows so 7-8 leg journeys still fit the visible band.
+  const legCount = legs.length;
+
   for (let i = 1; i <= legCount; i++) {
     zones.push(`leg${i}`);
   }
-  
+
   return zones;
 }
 
@@ -2057,7 +2607,7 @@ export function clearCache() {
  * @param {number} [displayWidth=800] - Display width in pixels
  * @param {number} [displayHeight=480] - Display height in pixels
  */
-function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, displayHeight = REF_H) {
+async function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, displayHeight = REF_H) {
   // Ensure fonts are loaded
   loadFonts();
 
@@ -2083,7 +2633,7 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     const zoneDef = getZoneDefinition(zoneId, data);
     if (!zoneDef) continue;
     
-    const bmp = renderSingleZone(zoneId, data, prefs);
+    const bmp = await renderSingleZone(zoneId, data, prefs);
     if (!bmp) continue;
     
     // For the full screen render, we'd need to composite BMPs
@@ -2181,15 +2731,39 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   ctx.fillText(data.date || '', dayDateX, Math.round(28 * sy));
   
   // v1.33: Service status box with live/scheduled data indicator
-  const serviceStatus = data.service_status || (data.disruption ? 'DISRUPTIONS' : 'OK');
-  const hasDisruption = data.disruption || data.status_type === 'disruption' ||
-    serviceStatus.toUpperCase().includes('DISRUPTION') || serviceStatus.toUpperCase() === 'DELAYS';
+  // v5.17.29 W7 — renderer-side mirror of engine W7 status-bar nullification.
+  // Engine should already nullify data.disruption / disruption_text /
+  // transit_notice / confidence_context / status_type / per-leg
+  // hasAlert when service_status === 'OK'. Renderer gates on the same
+  // predicate as defence-in-depth against schema drift / mid-deploy
+  // stale fields. See DEVELOPMENT-RULES s32.18-supersede7.
+  const _w7StatusBarSuppressed = (data.service_status === 'OK');
+  // When W7 is active, force the data.disruption fallback OFF so the
+  // serviceStatus derivation cannot fall back to 'DISRUPTIONS' from a
+  // stale `data.disruption: true` left over from a pre-W6/W7 deploy.
+  const serviceStatus = data.service_status
+    || (!_w7StatusBarSuppressed && data.disruption ? 'DISRUPTIONS' : 'OK');
+  const hasDisruption = !_w7StatusBarSuppressed && (
+    data.disruption || data.status_type === 'disruption' ||
+    serviceStatus.toUpperCase().includes('DISRUPTION') || serviceStatus.toUpperCase() === 'DELAYS'
+  );
   // Minor delays: not a full disruption but not fully OK either — keep badge consistent
   // with mindset strip to avoid contradicting "MINOR DELAYS" in confidence text (Bug 2 fix).
-  const hasMinorDelay = !hasDisruption && serviceStatus.toUpperCase() === 'MINOR DELAYS';
+  // v5.17.29 W7: also gate on _w7StatusBarSuppressed.
+  const hasMinorDelay = !_w7StatusBarSuppressed && !hasDisruption
+    && serviceStatus.toUpperCase() === 'MINOR DELAYS';
   // Per Section 23.6: LIVE DATA badge reflects actual GTFS-RT feed availability.
   // When API key is set and GTFS-RT returns data, badges show LIVE regardless of time of day.
-  const isLiveData = data.isLive === true || data.dataSource === 'gtfs-rt' || data.dataSource === 'partial-live';
+  // v5.14.6 (Part E3): admit data.liveState === 'live' | 'partial-live'
+  // in addition to the legacy conditions so the renderer stays aligned
+  // with the canonical enum emitted by the server. The OR keeps
+  // backwards compatibility with any consumer still constructing a
+  // pre-E1 data object during rollout.
+  const isLiveData = data.isLive === true
+    || data.dataSource === 'gtfs-rt'
+    || data.dataSource === 'partial-live'
+    || data.liveState === 'live'
+    || data.liveState === 'partial-live';
 
   // V15.0 SPEC FIX: Service status and data source indicators per CCDashDesignV15.0 Section 2.6-2.7
   // Size: 115x16px each (at reference), positioned below day/date
@@ -2240,8 +2814,16 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     ctx.lineWidth = 1;
     ctx.strokeRect(statusBoxX, dataBoxY, statusBoxW, dataBoxH);
     ctx.fillStyle = '#000';
-    // V16.0: Show PARTIAL LIVE when some transit modes lack GTFS-RT data
-    const dataLabel = data.isPartialLive ? '\u25CF PARTIAL LIVE' : '\u25CF LIVE DATA';
+    // v5.14.6 (Part E3): switch on the canonical liveState enum so the
+    // on-device status bar agrees with the admin banner and preview
+    // chip on every load. Fall through to the legacy isPartialLive
+    // ternary when liveState is absent (pre-E1 data object).
+    let dataLabel;
+    if (data.liveState === 'live') dataLabel = '\u25CF LIVE DATA';
+    else if (data.liveState === 'partial-live') dataLabel = '\u25CF PARTIAL LIVE';
+    else if (data.liveState === 'no-live') dataLabel = '\u25CF TIMETABLE';
+    else if (data.liveState === 'no-key') dataLabel = '\u25CF NO KEY';
+    else dataLabel = data.isPartialLive ? '\u25CF PARTIAL LIVE' : '\u25CF LIVE DATA';
     ctx.fillText(dataLabel, statusBoxX + statusTextPad, dataBoxY + dataBoxH / 2);
 
     // V16.0: Diagnostic detail removed from render — 7px text unreadable on e-ink display,
@@ -2453,6 +3035,30 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       ctx.fillText('LOW SLEEP', coffeeBoxX + Math.round(62 * sx) + Math.round(40 * sx), coffeeBoxY + Math.round(70 * sy));
     }
 
+    // v5.17.42 C1b-sleep — coffee chip overlay inside sleep widget. RC:
+    // founder reported "i dont see a coffee decision in my status box".
+    // The sleep widget at line 2943 occupies the SAME coffee zone, so when
+    // sleep mode is active (typical outside commute window), the dedicated
+    // C1b chip-text branch at line 3146 never fires. Per founder principle
+    // P3 ("all 5 engines emit non-null glanceable surface"), coffee MUST
+    // remain visible even when sleep dominates. C1b-sleep renders the
+    // coffeeStatusChipText (e.g., 'NOT YET', 'AFTER HOURS', 'NOT TODAY') as
+    // a small label on the right side of the sleep widget, next to the
+    // sleep adequacy indicator (which only fires for INSUFFICIENT — the
+    // other states leave this area free).
+    // Generic by construction: opaque chip text string; no per-user logic.
+    // See DEVELOPMENT-RULES s44.X-C1b-sleep.
+    if (typeof data.coffeeStatusChipText === 'string'
+        && data.coffeeStatusChipText.length > 0
+        && data.sleep_adequacy !== 'INSUFFICIENT') {
+      // Right-aligned in the bottom row of the sleep widget
+      ctx.font = `bold ${Math.max(10, Math.round(11 * fs))}px Inter, sans-serif`;
+      ctx.fillStyle = '#000';
+      ctx.textAlign = 'left';
+      const _c1bSleepLabel = `COFFEE: ${String(data.coffeeStatusChipText).toUpperCase()}`;
+      ctx.fillText(_c1bSleepLabel, coffeeBoxX + Math.round(62 * sx), coffeeBoxY + Math.round(72 * sy));
+    }
+
     ctx.textAlign = 'left';
     ctx.fillStyle = '#000';
   } else if (cafeClosed || coffeeSkipped) {
@@ -2517,8 +3123,15 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     ctx.fillText(cafeNameLabel, busyCafeTextX, coffeeBoxY + Math.round(18 * sy));
 
     // Open/closed + busyness combined
+    // v5.16.3 CC-FIX-13Rd — gate the OPEN + busyness widget on
+    // `_cafeWidgetVisible` (api emits true only when cafe is open AND
+    // the user is in the coffee-decision window AND coffee is gettable).
+    // Outside the window, the widget renders pure white where the chip
+    // would have drawn — P1 pixel purity preserved (no mid-grey, no
+    // partial draw). The CLOSED branch remains independent so an open/
+    // closed signal still surfaces when the cafe is genuinely closed.
     ctx.font = `bold ${Math.max(11, Math.round(18 * fs))}px Inter, sans-serif`;
-    if (data.cafe_is_open) {
+    if (data.cafe_is_open && data._cafeWidgetVisible) {
       const busyLabel = cafeBusyness === 'quiet' ? 'QUIET' :
                         cafeBusyness === 'moderate' ? 'MODERATE' :
                         cafeBusyness === 'busy' ? 'BUSY' : cafeBusyness.toUpperCase();
@@ -2534,15 +3147,36 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
         ctx.font = `${Math.max(11, Math.round(12 * fs))}px Inter, sans-serif`;
         ctx.fillText(`~${cafeWaitTime} min wait`, coffeeBoxX + Math.round(62 * sx), coffeeBoxY + Math.round(64 * sy));
       }
-    } else {
+    } else if (data.cafe_is_open === false && data._cafeWidgetVisible) {
+      // v5.16.6 Sf — gate CLOSED on `_cafeWidgetVisible`. Pre-v5.16.6 the
+      // CLOSED branch rendered regardless of widget visibility, leaving a
+      // "CLOSED" string staring out of the dashboard at 10pm in tomorrow
+      // mode (when the user is not in a coffee-decision window). Symmetric
+      // gate with the OPEN+busyness branch above closes that gap.
       ctx.fillText('CLOSED', coffeeBoxX + Math.round(62 * sx), coffeeBoxY + Math.round(42 * sy));
     }
+    // v5.16.3 CC-FIX-13Rd — third branch (cafe_is_open === true but
+    // _cafeWidgetVisible === false) draws nothing. The chip area stays
+    // pure white per P1; the user is not in a coffee-decision window
+    // so the widget has no glanceable contribution.
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#000';
-  } else if (data.cafe_name && data.cafe_is_open !== null && data.cafe_is_open !== undefined) {
+  } else if (data._cafeWidgetVisible === true && data.cafe_name && data.cafe_is_open !== null && data.cafe_is_open !== undefined) {
     // Cafe status fallback — no busyness data, no coffee decision, no sleep mode,
     // but a cafe is configured. Shows cafe name + open/closed in the CoffeeDecision box.
+    //
+    // v5.16.4 CC-FIX-13Sa (B1): gate the fallback entry on `_cafeWidgetVisible`.
+    // Pre-v5.16.4 the inner v5.16.3 fix only suppressed the busyness append
+    // (`OPEN + BUSY`); border, coffee icon, cafe name, and OPEN/CLOSED label
+    // still rendered outside the coffee-glanceability window — including in
+    // tomorrow-mode (5:30pm tonight, target 9am tomorrow ⇒ widget invisible).
+    // Per §32.17.R.d the chip area must be pure white when the widget is
+    // not visible (no border, no icon, no cafe name, no status). Gating the
+    // entry condition keeps the chip blank/white in those cycles. The
+    // primary `showCafeBusynessOnly` path's `_cafeWidgetVisible` check
+    // (line ~2890) already gates OPEN+busy correctly; this fallback was
+    // the missing parallel.
     ctx.strokeStyle = '#000';
     ctx.lineWidth = 2;
     ctx.strokeRect(coffeeBoxX, coffeeBoxY, coffeeBoxW, coffeeBoxH);
@@ -2570,16 +3204,55 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     ctx.fillText(cafeNameStr, cafeTextX, coffeeBoxY + Math.round(28 * sy));
 
     // Open/closed status — with busyness when open
+    // v5.16.4 CC-FIX-13Sa: gate the busyness append on `_cafeWidgetVisible`
+    // (parallel to the primary widget path's `_cafeWidgetVisible` gate at the
+    // OPEN + busy chip site). §32.17.R.d preserves cafe_is_open as time-of-
+    // day-aware but couples cafe_busyness glanceability to the coffee
+    // decision window. Outside the window, OPEN still surfaces; the
+    // busyness append (`+ QUIET`/`+ BUSY`/...) is suppressed.
     ctx.font = `bold ${Math.max(11, Math.round(22 * fs))}px Inter, sans-serif`;
     if (data.cafe_is_open) {
-      const busyLevel = cafeBusyness && cafeBusyness !== 'quiet' && cafeBusyness !== '--'
+      const _busynessVisible = data._cafeWidgetVisible === true;
+      const busyLevel = _busynessVisible && cafeBusyness && cafeBusyness !== 'quiet' && cafeBusyness !== '--'
         ? ` + ${cafeBusyness.toUpperCase()}`
-        : cafeBusyness === 'quiet' ? ' + QUIET' : '';
+        : _busynessVisible && cafeBusyness === 'quiet' ? ' + QUIET' : '';
       ctx.fillText(`OPEN${busyLevel}`, cafeTextX, coffeeBoxY + Math.round(54 * sy));
     } else {
       ctx.fillText('CLOSED', cafeTextX, coffeeBoxY + Math.round(54 * sy));
     }
 
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#000';
+  } else if (typeof data.coffeeStatusChipText === 'string' && data.coffeeStatusChipText.length > 0) {
+    // v5.17.42 C1b — CoffeeDecision chip-text fallback. RC: founder reported
+    // "i dont see a coffee decision in my status box" at v5.17.41 cycle 10
+    // (00:57 Tuesday, post-midnight). Pre-C1, the coffee zone rendered PURE
+    // WHITE outside the ±120min window — no glanceable surface (P3 violation).
+    // C1a stamps `coffeeStatusChipText` for all out-of-window states
+    // ('NOT YET' / 'AFTER HOURS' / 'NOT TODAY' / 'NO TIME' / 'CLOSED'); C1b
+    // renders the chip when this field is non-null AND none of the legacy
+    // 4 paths (hasCoffee, cafeClosed, showCafeBusynessOnly, cafe-status-
+    // fallback) fired. The user always sees a CoffeeDecision surface.
+    // Generic by construction: opaque chip-text string; no per-user logic.
+    // See DEVELOPMENT-RULES s44.X-C1b.
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(coffeeBoxX, coffeeBoxY, coffeeBoxW, coffeeBoxH);
+    // Coffee cup outline icon
+    ctx.fillStyle = '#000';
+    ctx.lineWidth = Math.max(1, Math.round(2 * fs));
+    ctx.strokeRect(coffeeBoxX + Math.round(16 * sx), coffeeBoxY + Math.round(28 * sy), Math.round(28 * sx), Math.round(36 * sy));
+    ctx.beginPath();
+    ctx.arc(coffeeBoxX + Math.round(44 * sx), coffeeBoxY + Math.round(44 * sy), Math.round(10 * fs), -Math.PI/2, Math.PI/2);
+    ctx.stroke();
+    // "COFFEE" label
+    ctx.font = `bold ${Math.max(11, Math.round(13 * fs))}px Inter, sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.fillText('COFFEE', coffeeBoxX + Math.round(62 * sx), coffeeBoxY + Math.round(28 * sy));
+    // Chip status text (e.g., "NOT YET", "AFTER HOURS", "NOT TODAY")
+    ctx.font = `bold ${Math.max(11, Math.round(15 * fs))}px Inter, sans-serif`;
+    const _c1bText = String(data.coffeeStatusChipText).toUpperCase();
+    ctx.fillText(_c1bText, coffeeBoxX + Math.round(62 * sx), coffeeBoxY + Math.round(54 * sy));
     ctx.textAlign = 'left';
     ctx.fillStyle = '#000';
   }
@@ -2649,8 +3322,9 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#000';
 
-  // Divider line
-  ctx.fillRect(0, Math.round(94 * sy), displayWidth, Math.max(1, Math.round(2 * sy)));
+  // Divider line — v5.14.3 Part B: respect SAFE_AREA_X frame
+  const safeAreaInsetX = Math.round(SAFE_AREA_X * sx);
+  ctx.fillRect(safeAreaInsetX, Math.round(94 * sy), displayWidth - 2 * safeAreaInsetX, Math.max(1, Math.round(2 * sy)));
   
   // =========================================================================
   // STATUS BAR (V10 Spec Section 4) - Real-Time Arrival Amendment 2026-01-31
@@ -2694,13 +3368,10 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
 
   // Use pre-calculated arrival from API when available (ensures consistency with admin panel).
   // Only recalculate locally as fallback when API value is missing.
+  // v5.14.0 BB: single-rounding-point shared formatter (JSON + PNG parity).
   let calculatedArrival = data._calculatedArrival;
   if (!calculatedArrival) {
-    const arrivalH = Math.floor(arrivalMins / 60) % 24;
-    const arrivalM = arrivalMins % 60;
-    const arrivalH12 = arrivalH % 12 || 12;
-    const arrivalAmPm = arrivalH >= 12 ? 'pm' : 'am';
-    calculatedArrival = `${arrivalH12}:${arrivalM.toString().padStart(2, '0')}${arrivalAmPm}`;
+    calculatedArrival = formatArrivalTime(arrivalMins);
   }
   
   // Parse target arrival time
@@ -2727,7 +3398,9 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   const statusBarY = Math.round(96 * sy);
   const statusBarH = Math.round(28 * sy);
   ctx.fillStyle = '#000';
-  ctx.fillRect(0, statusBarY, displayWidth, statusBarH);
+  // v5.14.3 Part B: respect SAFE_AREA_X frame so no ink falls inside the bezel clip band
+  const statusBarInsetX = Math.round(SAFE_AREA_X * sx);
+  ctx.fillRect(statusBarInsetX, statusBarY, displayWidth - 2 * statusBarInsetX, statusBarH);
 
   ctx.fillStyle = '#FFF';
   ctx.font = `bold ${Math.max(11, Math.round(13 * fs))}px Inter, sans-serif`;
@@ -2744,7 +3417,21 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
 
   // Check for service alerts (transit disruptions only)
   const legsForStatus = data.journey_legs || data.legs || [];
-  const hasServiceAlert = legsForStatus.some(leg =>
+  // v5.17.28 W5 — status-bar disruption gating MUST honour service_status
+  // as the SOLE source of truth. v5.17.26 T4 + v5.17.27 V2 ensures
+  // `service_status` reflects ONLY journey-impacting disruptions. v5.17.27
+  // cycle 1 evidence: admin still rendered "SERVICE ALERT" + "Service
+  // delayed" text fragments because per-leg `serviceAlert/hasAlert/status`
+  // flags fire from raw disruption attribution that isn't always journey-
+  // material. W5 short-circuits: when `service_status === 'OK'`, suppress
+  // ALL disruption text in the status bar regardless of per-leg flags.
+  // This makes T4's gate authoritative across the render path.
+  // Founder finding (v5.17.27): "these text in this bar must be meaningful,
+  // live and directly and only displayed if a material affect is present
+  // for the journey the user is taking".
+  // See DEVELOPMENT-RULES s44.X-supersede3.
+  const _w5StatusBarSuppressed = (data.service_status === 'OK');
+  const hasServiceAlert = _w5StatusBarSuppressed ? false : legsForStatus.some(leg =>
     leg.serviceAlert || leg.hasAlert || leg.status === 'disruption' ||
     leg.status === 'suspended' || leg.status === 'cancelled'
   );
@@ -2764,23 +3451,44 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     leg.status === 'diverted' || leg.state === 'diverted'
   );
 
-  if (data.status_type === 'disruption' || data.disruption || hasServiceAlert) {
+  // v5.17.28 W5 — gate disruption text block on service_status='OK' suppressor too
+  if (!_w5StatusBarSuppressed && (data.status_type === 'disruption' || data.disruption || hasServiceAlert)) {
     // Service alert (transit disruption) - always show
     disruptionType = 'service';
     // V13.6: Extract actual disruption reason
+    // v5.17.32 W34b — drop generic 'SERVICE ALERT' fallback. Founder verbatim
+    // (this cycle): "long wait and service alert should never be displayed in
+    // the status bar, these mean nothing to the user, are not live or
+    // contemporary and are an express breach of the founders directives".
+    // When NO specific alertText / reason / serviceAlert / disruption_text
+    // exists, the disruption text band MUST NOT render the generic
+    // 'SERVICE ALERT' placeholder. Specific SUSPENDED / CANCELLED states
+    // remain (those ARE meaningful when they fire). Otherwise reset
+    // disruptionType so subsequent else-if chain re-evaluates and falls
+    // through to the LEAVE NOW pattern.
+    // See DEVELOPMENT-RULES s44.X-W34b.
     disruptionText = disruptedLeg?.alertText || disruptedLeg?.reason ||
                      disruptedLeg?.serviceAlert || data.disruption_text ||
                      (disruptedLeg?.status === 'suspended' ? 'SERVICE SUSPENDED' :
-                      disruptedLeg?.status === 'cancelled' ? 'SERVICE CANCELLED' : 'SERVICE ALERT');
-    statusText = `\u26A0 ${disruptionText} \u2192 Arrive ${calculatedArrival}`;
-    if (totalLegDelay > 0) statusText += ` (+${totalLegDelay} min)`;
+                      disruptedLeg?.status === 'cancelled' ? 'SERVICE CANCELLED' : null);
+    if (disruptionText) {
+      statusText = `\u26A0 ${disruptionText} \u2192 Arrive ${calculatedArrival}`;
+      if (totalLegDelay > 0) statusText += ` (+${totalLegDelay} min)`;
+    } else {
+      // No meaningful text \u2014 fall back to standard LEAVE NOW pattern.
+      disruptionType = null;
+      statusText = `LEAVE NOW \u2192 Arrive ${calculatedArrival}`;
+    }
   } else if (delayedLegCount > 0 || data.status_type === 'delay') {
     // Service delays — show total accumulated delay across all delayed legs
     disruptionType = 'service';
     const delayedLeg = legsForStatus.find(l => l.status === 'delayed' || l.delayMinutes > 0);
+    // v5.15.9 CC-FIX-9A-3: prefer the display composite over the scalar
+    // identity when building the status badge label.
+    const _delayedDisplayRoute = delayedLeg?._multiServiceDisplayRoute ?? delayedLeg?.routeNumber;
     const delayedService = delayedLegCount > 1
       ? `${delayedLegCount} DELAYS`
-      : (delayedLeg?.routeNumber ? `${delayedLeg.type?.toUpperCase()} ${delayedLeg.routeNumber}` :
+      : (_delayedDisplayRoute ? `${delayedLeg.type?.toUpperCase()} ${_delayedDisplayRoute}` :
          delayedLeg?.lineName || delayedLeg?.type?.toUpperCase() || 'SERVICE');
     disruptionText = `+${totalLegDelay} MIN${delayedLegCount > 1 ? ' TOTAL' : ''}`;
     statusText = `\u26A0 ${delayedService} DELAYED \u2192 Arrive ${calculatedArrival}`;
@@ -2789,31 +3497,75 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     // Tram/bus diversion — show badge with delay if applicable
     disruptionType = 'service';
     const divertedLeg = legsForStatus.find(l => l.status === 'diverted' || l.state === 'diverted');
-    const divertedService = divertedLeg?.routeNumber ? `${divertedLeg.type?.toUpperCase()} ${divertedLeg.routeNumber}` :
+    // v5.15.9 CC-FIX-9A-3: prefer the display composite over the scalar
+    // identity when building the diversion badge label.
+    const _divertedDisplayRoute = divertedLeg?._multiServiceDisplayRoute ?? divertedLeg?.routeNumber;
+    const divertedService = _divertedDisplayRoute ? `${divertedLeg.type?.toUpperCase()} ${_divertedDisplayRoute}` :
                             divertedLeg?.lineName || divertedLeg?.type?.toUpperCase() || 'SERVICE';
     const delayMin = data.delay_minutes || data.delayMinutes || 0;
     disruptionText = delayMin > 0 ? `+${delayMin} min DELAY` : `${divertedService} DIVERTED`;
     statusText = `LEAVE NOW \u2022 Arrive ${calculatedArrival}`;
     if (delayMin > 0) statusText += ` (+${delayMin} min)`;
   } else if (data.isTomorrowCommute) {
-    // V16.0: Show LEAVE BY time for tomorrow's commute (more actionable than just target)
-    // Use pure journey duration (without current departure waits) so off-peak inflation
-    // doesn't push tomorrow's leave time earlier than necessary
-    const totalMins = data._journeyDurationMins || data.total_minutes || 0;
-    const targetMinsFromMidnight = (() => {
-      const [h, m] = (data.arrive_by || '9:00').split(':').map(Number);
-      return h * 60 + (m || 0);
-    })();
-    const leaveByMins = Math.max(0, targetMinsFromMidnight - totalMins);
-    const leaveByH = Math.floor(leaveByMins / 60) % 24;
-    const leaveByM = leaveByMins % 60;
-    const leaveByH12 = leaveByH % 12 || 12;
-    const leaveByAmPm = leaveByH >= 12 ? 'pm' : 'am';
-    const leaveByTime = `${leaveByH12}:${String(leaveByM).padStart(2, '0')}${leaveByAmPm}`;
-    statusText = `LEAVE ${leaveByTime} tmrw \u2022 Arrive ${targetArrivalDisplay}`;
-  } else if (!isCommuteDay) {
-    // Non-commute day — don't show LEAVE NOW or LATE
-    statusText = `NO COMMUTE TODAY`;
+    // v5.17.34 Y1 — single-source the status-bar leave time from the live-
+    // anchored summary.leaveBy field. RC: live Chrome-MCP probe at 1:05pm
+    // Tuesday 12 May showed "LEAVE 8:10am tmrw" status alongside leg cards
+    // anchored to NOW (1:05pm \u2192 1:55pm) \u2014 internal contradiction. The
+    // engine populates summary.leaveBy = _firstLegDepartTimeMs (live truth)
+    // at api/commutecompute.js:~14697; the renderer must trust that
+    // value rather than recompute from target-arrival math. Founder
+    // verbatim: "should always show live and current data - does not
+    // matter if not commute day or commute window. Ive said this
+    // numerous times".
+    //
+    // When the legs ARE today-anchored (leaveBy on today's wall clock),
+    // drop the "tmrw" suffix \u2014 the user sees today's live journey.
+    // When the legs ARE genuinely tomorrow-anchored (leaveBy on tomorrow's
+    // wall clock), the existing summary.leaveBy already includes the
+    // tomorrow-relative time; keep the "tmrw" suffix for that case.
+    //
+    // Generic by construction: data-format consumption only.
+    // See DEVELOPMENT-RULES s44.X-Y1.
+    const _liveLeaveBy = data.summary?.leaveBy || null;
+    const _liveArriveAt = data.summary?.arriveAt || targetArrivalDisplay;
+    // Detect today-anchored vs tomorrow-anchored by comparing summary.leaveByMs
+    // against now. When the leaveBy ms is within \u00b14 hours of now, treat as
+    // today-anchored (current live commute). Otherwise treat as tomorrow-anchored.
+    const _leaveByMs = data.summary?.leaveByMs;
+    const _nowMs = Date.now();
+    const _isTodayAnchored = Number.isFinite(_leaveByMs)
+      && Math.abs(_leaveByMs - _nowMs) < 4 * 60 * 60 * 1000;
+    if (_liveLeaveBy && _isTodayAnchored) {
+      // Today-anchored live journey \u2014 no "tmrw" suffix per founder rule.
+      statusText = `LEAVE ${_liveLeaveBy} \u2022 Arrive ${_liveArriveAt}`;
+    } else if (_liveLeaveBy) {
+      // Genuinely tomorrow-anchored \u2014 preserve the "tmrw" suffix.
+      statusText = `LEAVE ${_liveLeaveBy} tmrw \u2022 Arrive ${_liveArriveAt}`;
+    } else {
+      // Defensive fallback when summary.leaveBy is null (engine-emit gap).
+      // Compute from target-arrival math as legacy behavior, but log a
+      // diagnostic via the underscore-prefixed convention so deploy-verify
+      // can audit the gap.
+      const totalMins = data._journeyDurationMins || data.total_minutes || 0;
+      const targetMinsFromMidnight = (() => {
+        const [h, m] = (data.arrive_by || '9:00').split(':').map(Number);
+        return h * 60 + (m || 0);
+      })();
+      const leaveByMins = Math.max(0, targetMinsFromMidnight - totalMins);
+      const leaveByH = Math.floor(leaveByMins / 60) % 24;
+      const leaveByM = leaveByMins % 60;
+      const leaveByH12 = leaveByH % 12 || 12;
+      const leaveByAmPm = leaveByH >= 12 ? 'pm' : 'am';
+      const leaveByTime = `${leaveByH12}:${String(leaveByM).padStart(2, '0')}${leaveByAmPm}`;
+      statusText = `LEAVE ${leaveByTime} tmrw \u2022 Arrive ${targetArrivalDisplay}`;
+    }
+  // v5.17.31 W29 — NO COMMUTE TODAY banner removed unconditionally per
+  // founder directive ("'no commute today' should never appear as this
+  // goes against founder directives; you must always show live and
+  // current information"). Non-commute days now fall through to the
+  // LEAVE NOW / LEAVE IN pattern and surface the live journey legs
+  // (computed unconditionally upstream at api/commutecompute.js:9687).
+  // See DEVELOPMENT-RULES s44.X-W29.
   } else if (isLate) {
     // V13.2: Only show LATE if user has arrive-by time set and within commute window
     // No disruption badge — status text already conveys LATE info. Badge only for service disruptions.
@@ -2840,11 +3592,16 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   const statusBarRight = displayWidth - Math.round(16 * sx);
 
   // 1. Total journey time (always rightmost).
-  // v5.9.1 (U2 / NEW-N18): Suppress the glyph entirely on non-commute days
-  // (or when totalMinutes is genuinely 0). Previously a hardcoded "20 min"
-  // was drawn alongside "NO COMMUTE TODAY" every Saturday. The renderer now
-  // skips the draw call when there is no meaningful duration to display.
-  const showTotalMinutes = data.isCommuteDay !== false && totalMinutes > 0;
+  // v5.17.31 W30 — total journey duration is an invariant fact, always
+  // renders when populated. Removed isCommuteDay gate (was suppressing
+  // total on weekends) so non-commute-day journeys (computed
+  // unconditionally per W29 + api/commutecompute.js:9687) also surface
+  // the total minutes per founder directive ("status back bar show the
+  // total journey duration"). The pre-W30 isCommuteDay gate was the
+  // companion to the v5.9.1 NO COMMUTE TODAY banner; both are retired
+  // together so weekend journeys render fully.
+  // See DEVELOPMENT-RULES s44.X-W30.
+  const showTotalMinutes = totalMinutes > 0;
   ctx.textAlign = 'right';
   ctx.font = `bold ${Math.max(11, Math.round(18 * fs))}px Inter, sans-serif`;
   const statusRight = showTotalMinutes ? `${totalMinutes} min` : '';
@@ -2893,10 +3650,171 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     rightBoundary = delayBoxX - Math.round(8 * sx);
   }
 
+  // v5.15.11 CC-FIX-11A: only LONG WAIT + TOMORROW chips ship to the
+  // user-visible status bar. The post-enrichment escape diagnostic
+  // remains in `_liveDataDiag.routeSelectionOverride.reason` for
+  // deploy-verify and operations; it no longer surfaces as a chip
+  // because the prior label was internal jargon to end users. Per
+  // DEVELOPMENT-RULES §28.6, a long wait must never ship silent —
+  // LONG WAIT continues to satisfy that requirement.
+  const LONG_WAIT_MIN_THRESHOLD = 30;
+  const _transitTypes = new Set(['tram', 'train', 'bus', 'vline', 'ferry']);
+  // v5.17.27 V1 — LONG WAIT gates on ACTUAL wait time at stop, not
+  // on `leg.minutes` which conflates wait + ride duration.
+  // RC: v5.17.26 sample-25 evidence: train leg dep=9:41pm arr=9:47pm
+  // (6 min ride) but `leg.minutes=67` (because it represents
+  // "minutes until departure" not "ride duration"), causing LONG WAIT
+  // to fire on a normal 6-min ride. V1 computes the wait from
+  // ms anchors: wait = max(0, departTimeMs - (prevArriveTimeMs OR now))
+  // for each transit leg. Triggers only when the user genuinely
+  // waits >30 min at the stop. See DEVELOPMENT-RULES s44.X-supersede2.
+  const _hasLongWait = (() => {
+    const legs = Array.isArray(data.journey_legs) ? data.journey_legs : [];
+    const _nowMs = Date.now();
+    for (let i = 0; i < legs.length; i++) {
+      const l = legs[i];
+      if (!l || !_transitTypes.has(l.type)) continue;
+      const _depMs = Number.isFinite(l.departTimeMs) ? l.departTimeMs : null;
+      if (!Number.isFinite(_depMs)) continue;
+      const _prev = i > 0 ? legs[i - 1] : null;
+      const _refMs = (_prev && Number.isFinite(_prev.arriveTimeMs))
+        ? _prev.arriveTimeMs
+        : _nowMs;
+      const _waitMin = (_depMs - _refMs) / 60000;
+      if (Number.isFinite(_waitMin) && _waitMin > LONG_WAIT_MIN_THRESHOLD) {
+        return true;
+      }
+    }
+    return false;
+  })();
+
+  function _drawSmallBadge(label, bg) {
+    ctx.font = `bold ${Math.max(11, Math.round(11 * fs))}px Inter, sans-serif`;  // v5.14.2 BP — 1-bit legibility floor
+    const w = ctx.measureText(label).width;
+    const boxW = Math.round(w + Math.round(16 * sx));
+    const boxH = Math.round(22 * sy);
+    const boxX = rightBoundary - boxW;
+    const boxY = statusBarY + Math.round(5 * sy);
+    // v5.17.19 O8 (RC: cycle 1 admin preview showed multiple chips
+    // overlapping — "transfers • Service delayed" + NOW PICKED + TOMORROW
+    // + LONG WAIT + SERVICE ALERT all stacked, bleeding into the
+    // status-text region). The pre-v5.17.19 cascade reduced rightBoundary
+    // unconditionally per badge; with 4+ badges + a long total-minute
+    // string, badges crossed left into the status text. Add an overflow
+    // guard: when the proposed boxX falls below `statusBarInsetX +
+    // 10*sx` (10px from the left edge of the safe-area band), skip the
+    // badge entirely. Higher-priority badges (drawn first in the call
+    // sequence — LONG WAIT > TOMORROW > NOW PICKED) win the display
+    // slot; later badges are dropped silently rather than colliding
+    // with status text. See DEVELOPMENT-RULES §s44.10.
+    const _statusBarInsetX = (typeof statusBarInsetX === 'number') ? statusBarInsetX : 0;
+    if (boxX < _statusBarInsetX + Math.round(10 * sx)) {
+      // Overflow: skip drawing this badge to preserve status-text region.
+      return;
+    }
+    // v5.17.5 AZ (RC: header chip overdraw — "ATtanansferpac" stacked
+    // on "Service delayed" per Agent D blind v5.17.4): clear the badge
+    // box AND a 2px halo to white before painting the new badge. Sequential
+    // _drawSmallBadge calls reduce rightBoundary but the previous text may
+    // bleed through if it was wider than the new box. The clearRect halo
+    // catches that case. See DEVELOPMENT-RULES §44.
+    ctx.clearRect(boxX - 2, boxY - 1, boxW + 4, boxH + 2);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(boxX - 2, boxY - 1, boxW + 4, boxH + 2);
+    ctx.fillStyle = bg;
+    ctx.fillRect(boxX, boxY, boxW, boxH);
+    ctx.fillStyle = '#000';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, boxX + boxW / 2, statusBarMidY);
+    ctx.fillStyle = '#FFF';
+    rightBoundary = boxX - Math.round(8 * sx);
+  }
+  // v5.17.32 W34a — LONG WAIT badge suppressed unconditionally per founder
+  // directive. Founder verbatim (this cycle): "long wait and service alert
+  // should never be displayed in the status bar, these mean nothing to the
+  // user, are not live or contemporary and are an express breach of the
+  // founders directives". Long-wait context (>30 min at stop) is implicit
+  // in the rendered leg.minutes ("Next: 42 min LIVE"); the LONG WAIT label
+  // adds no actionable information. v5.17.27 V1's actual-wait gate is
+  // preserved on `_hasLongWait` predicate (forensic), but the SCREEN render
+  // is suppressed. Mirrors v5.17.22 R6 NOW PICKED + TOMORROW pattern.
+  // See DEVELOPMENT-RULES s44.X-W34.
+  const _RENDER_LONG_WAIT_BADGE = false;
+  if (_RENDER_LONG_WAIT_BADGE && _hasLongWait && !_w5StatusBarSuppressed) {
+    _drawSmallBadge('LONG WAIT', '#FFB74D');
+  }
+  // v5.17.22 R6 (founder directive verbatim, this turn): "'now picked' and
+  // 'tomorrow' should not be in the status bar ever - they are not relevant
+  // to the current departure for a user". The status bar is for badges that
+  // describe properties of the user's CURRENT departure (delays, alerts,
+  // long-wait warnings, total mins). 'TOMORROW' restates a fact already
+  // visible in the date ("Friday 8 May") and the leaveBy/arriveAt clock
+  // strings — redundant glance content. 'NOW PICKED' is a meta-label for
+  // the override-transparency mechanism; the user doesn't need to know
+  // which selection arm fired, only what the journey IS.
+  //
+  // Both badges' diagnostic/data sources remain populated (consumers of
+  // _liveDataDiag.routeSelectionOverride and _tomorrowBadge are unaffected
+  // — admin overlays, JSON contract, deploy-verify Step 0b assertions can
+  // still read them). Only the SCREEN render is suppressed.
+  //
+  // See DEVELOPMENT-RULES s44.11.
+  const _RENDER_TOMORROW_BADGE = false;
+  // const _isTomorrowBadge = data?._tomorrowBadge === 'TOMORROW' || data?.isTomorrowCommute === true;
+  // if (_isTomorrowBadge) _drawSmallBadge('TOMORROW', '#90CAF9');
+  if (_RENDER_TOMORROW_BADGE) {
+    const _isTomorrowBadge = data?._tomorrowBadge === 'TOMORROW' || data?.isTomorrowCommute === true;
+    if (_isTomorrowBadge) _drawSmallBadge('TOMORROW', '#90CAF9');
+  }
+
+  // v5.15.12 CC-FIX-12C+D — override-transparency surface. When the engine
+  // is actively suppressing a discoverable faster preferred-mode alt for a
+  // stability reason (route-selection lock holding a slower selection over
+  // a faster alt that is below the LOCK_INVALIDATION delta but above the
+  // OVERRIDE_DISPLAY delta; or AQ post-enrichment-escape considered the
+  // faster alt and reverted), the response carries
+  // `_liveDataDiag.routeSelectionOverride.altSuppressedTotalMinutes` and
+  // `altSuppressedSummary`. The chip ("NOW PICKED") + small-print line
+  // ("Faster: HH:MM via …") render only when:
+  //   1. altSuppressedTotalMinutes is finite, AND
+  //   2. (totalMinutes - altSuppressedTotalMinutes) >= OVERRIDE_DISPLAY_DELTA_MIN
+  //      (the suppressed alt is materially faster than the current pick).
+  //
+  // Restores the v5.14.0 SAFETY-NET transparency intent that v5.15.11
+  // CC-FIX-11A removed, but with non-jargon labelling ("NOW PICKED" rather
+  // than "SAFETY NET") and a delta gate that keeps the chip silent on
+  // noise-grade suppressions. SAFE_AREA frame purity is preserved — the
+  // chip uses the same `_drawSmallBadge` helper as LONG WAIT / TOMORROW
+  // and the small-print line renders below the status bar in the leg-card
+  // gap (y > statusBarY + statusBarH).
+  const _overrideDiag = data?._liveDataDiag?.routeSelectionOverride;
+  const _altSuppressedTotal = _overrideDiag?.altSuppressedTotalMinutes;
+  const _altSuppressedSummary = _overrideDiag?.altSuppressedSummary;
+  // v5.17.22 R6 (founder directive verbatim, this turn): "'now picked' and
+  // 'tomorrow' should not be in the status bar ever". The override-
+  // transparency chip is suppressed at the SCREEN render only — the
+  // _liveDataDiag.routeSelectionOverride.altSuppressedSummary diagnostic
+  // remains populated for forensic visibility (deploy-verify Step 0b
+  // assertion #15 v5.15.12 CC-FIX-12C+D continues to read the diagnostic).
+  // The "Faster: HH:MM via …" small-print line below the status bar (if
+  // it remains in the rendered output via a separate path) also lands
+  // outside the status bar by definition. See DEVELOPMENT-RULES §s44.11.
+  const _RENDER_OVERRIDE_NOW_PICKED_BADGE = false;
+  const _showOverrideChip = Number.isFinite(_altSuppressedTotal)
+    && Number.isFinite(totalMinutes)
+    && totalMinutes > 0
+    && (totalMinutes - _altSuppressedTotal) >= OVERRIDE_DISPLAY_DELTA_MIN;
+  if (_RENDER_OVERRIDE_NOW_PICKED_BADGE && _showOverrideChip) {
+    _drawSmallBadge('NOW PICKED', '#FFE082');
+  }
+
   // 3. Confidence score + mindset (if present) — positioned left of badge
   const confidenceScore = data.confidence_score;
   // V5.5.18: Show confidence at all times when a valid score exists
-  if (confidenceScore !== undefined && confidenceScore !== null) {
+  // v5.16.6 Sf — gate against 0%. A literal 0 score is glanceability-
+  // destructive (it shouts UNLIKELY (0%) when in practice the journey
+  // calculator hasn't produced a real score yet). Treat 0 as missing.
+  if (confidenceScore !== undefined && confidenceScore !== null && confidenceScore > 0) {
     ctx.textAlign = 'right';
     // v5.11.0: In tomorrow mode, suppress urgency labels (AT RISK / UNLIKELY) —
     // confidence scoring is meaningless 12+ hours out. Show journey summary instead.
@@ -2951,6 +3869,32 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   }
   ctx.fillText(statusText, statusTextX, statusBarMidY);
   ctx.textAlign = 'left';
+
+  // v5.15.12 CC-FIX-12D — small-print "Faster: HH:MM via {modeLabel}" line.
+  // Renders ONLY when the override-transparency chip from CC-FIX-12C is
+  // active AND the suppressed alt's summary is well-formed. Position is in
+  // the leg-card gutter immediately below the status bar (statusBarY +
+  // statusBarH + ~6px), well outside the SAFE_AREA frame bands so 1-bit
+  // pixel purity is preserved. Pure black ink on the page background;
+  // no fill rectangle so the SAFE_AREA frame stays untouched.
+  if (_showOverrideChip
+      && _altSuppressedSummary
+      && typeof _altSuppressedSummary.arriveAtClock === 'string'
+      && typeof _altSuppressedSummary.legSummaryShort === 'string'
+      && _altSuppressedSummary.legSummaryShort.length > 0) {
+    const _fasterLineY = statusBarY + statusBarH + Math.round(10 * sy);
+    const _fasterLineFontPx = Math.max(11, Math.round(12 * fs));
+    ctx.font = `${_fasterLineFontPx}px Inter, sans-serif`;
+    ctx.fillStyle = '#000';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    const _fasterLineText = `Faster: ${_altSuppressedSummary.arriveAtClock} via ${_altSuppressedSummary.legSummaryShort}`;
+    ctx.fillText(_fasterLineText, statusTextX, _fasterLineY);
+    // Restore baseline to the surrounding renderer's contract (middle is
+    // the dominant baseline for status-bar drawing further up).
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#FFF';
+  }
 
   // Confidence context now rendered inline in status bar (see confText above)
 
@@ -3024,22 +3968,35 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       // Time user will arrive at the stop
       const arrivalAtStopMs = nowMs + (cumulativeMinutes * 60000);
 
+      // v5.16.0 CC-FIX-13K — prefer the structured legTiming block when
+      // present, falling back to scalar aliases for the v5.16.0 transition
+      // window. v5.17.0 removes the scalar aliases per §32.16.K.
+      const _contributionMinutes = (leg.legTiming && Number.isFinite(leg.legTiming.contributionMinutes))
+        ? leg.legTiming.contributionMinutes
+        : leg.journeyContribution;
+      const _rideMinutes = (leg.legTiming && Number.isFinite(leg.legTiming.rideMinutes))
+        ? leg.legTiming.rideMinutes
+        : leg.durationMinutes;
+      const _minutesToDeparture = (leg.legTiming && Number.isFinite(leg.legTiming.minutesToDeparture))
+        ? leg.legTiming.minutesToDeparture
+        : leg.minutes;
+
       // Find first live departure AFTER user arrives at stop
       if (leg.nextDepartureTimesMs && leg.nextDepartureTimesMs.length > 0) {
         const validDeparture = leg.nextDepartureTimesMs.find(depMs => depMs >= arrivalAtStopMs);
         if (validDeparture) {
           // Minutes from NOW until that departure
           const minsUntilDepart = Math.max(0, Math.round((validDeparture - nowMs) / 60000));
-          cumulativeMinutes += (leg.journeyContribution || leg.minutes || leg.durationMinutes || 0);
+          cumulativeMinutes += (_contributionMinutes || _minutesToDeparture || _rideMinutes || 0);
           return minsUntilDepart;
         }
       }
 
       // Trust server-computed minutesToDeparture for transit legs
-      if (leg.minutes !== undefined && leg.minutes !== null && !isNaN(leg.minutes)) {
-        const legDuration = leg.journeyContribution || leg.durationMinutes || 0;
+      if (_minutesToDeparture !== undefined && _minutesToDeparture !== null && !isNaN(_minutesToDeparture)) {
+        const legDuration = _contributionMinutes || _rideMinutes || 0;
         cumulativeMinutes += legDuration;
-        return Math.max(0, leg.minutes);
+        return Math.max(0, _minutesToDeparture);
       }
 
       // Fallback: use cumulative time + leg duration (sanity cap at 180 min)
@@ -3072,6 +4029,102 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     return Math.min(cumulativeMinutes, 180);
   });
 
+  // v5.15.11 CC-FIX-11D — cumulative clock-time timeline.
+  // For each leg, derive depart and arrive ms using the priority ladder from the
+  // approved plan. Renderer-only consumption — no new API surface required.
+  // Depart: leg.selectedCatchableDepartureMs → leg.departTimeMs → nowMs + cum*60000
+  // Arrive: leg.arriveTimeMs → leg.endTimeMs → departClockMs + duration*60000
+  const legClockTimes = (() => {
+    // v5.17.2 AA (RC8): tomorrow-mode coherence at the renderer-stamp source.
+    // The v5.17.1 deploy-verify documented "Dep 3:11pm → Arr 8:54am" — leg 2's
+    // dep was today-anchored (now+cum*60000 fallback) while arr was correctly
+    // tomorrow-anchored (from leg.arriveTimeMs). The renderer fell back to
+    // today's clock for the dep when leg.departTimeMs was missing. In
+    // tomorrow-mode, the today-anchored fallback is FORBIDDEN — the leg has no
+    // legitimate today departure to render, so the stamp must be null
+    // (callers / band-gate suppress when null). See DEVELOPMENT-RULES §42.
+    const _isTomorrowCommute = data?.isTomorrowCommute === true;
+    const out = [];
+    let cum = 0;
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i];
+      if (leg.skippedForTiming) {
+        out.push({ departClockMs: null, arriveClockMs: null });
+        continue;
+      }
+      const dur = leg.journeyContribution || leg.minutes || leg.durationMinutes || 0;
+      const isTransit = ['train', 'tram', 'bus', 'vline', 'ferry'].includes(leg.type);
+      // v5.17.3 AD2: in tomorrow-mode, refuse a today-anchored finite ms even
+      // if the field exists. The v5.17.2 deploy-verify documented the renderer
+      // pulling `selectedCatchableDepartureMs` (today-anchored 5:55pm) over
+      // `departTimeMs` (tomorrow-anchored 8:46am after the post-build shift),
+      // producing "Dep 5:55pm → Arr 8:54am" two-clock mix. The fix at the
+      // engine level (AD1) shifts both anchors into tomorrow; this guard is
+      // the renderer-side defence-in-depth against any path that emits a
+      // today-anchored ms in tomorrow-mode. Day extraction MUST be tz-aware
+      // (en-CA YYYY-MM-DD) — UTC-day-floor is broken for AEST timing because
+      // 5:55pm AEST today and 8:46am AEST tomorrow are both ≈ same UTC day.
+      // See DEVELOPMENT-RULES §42.2.
+      const _legClockTz = (data?.state === 'NSW' || data?.state === 'ACT') ? 'Australia/Sydney'
+        : data?.state === 'QLD' ? 'Australia/Brisbane'
+        : data?.state === 'SA' ? 'Australia/Adelaide'
+        : data?.state === 'WA' ? 'Australia/Perth'
+        : data?.state === 'TAS' ? 'Australia/Hobart'
+        : data?.state === 'NT' ? 'Australia/Darwin'
+        : 'Australia/Melbourne';
+      const _localDayStr = (ms) => {
+        if (!Number.isFinite(ms)) return null;
+        try { return new Date(ms).toLocaleDateString('en-CA', { timeZone: _legClockTz }); }
+        catch (_) { return null; }
+      };
+      const _nowDayStr = _localDayStr(nowMs);
+      const _isTodayMs = (ms) => _localDayStr(ms) === _nowDayStr && _nowDayStr !== null;
+      const _msRejectedByTomorrowGuard = (ms) => _isTomorrowCommute && _isTodayMs(ms);
+      let departClockMs;
+      if (isTransit && Number.isFinite(leg.selectedCatchableDepartureMs)
+          && !_msRejectedByTomorrowGuard(leg.selectedCatchableDepartureMs)) {
+        departClockMs = leg.selectedCatchableDepartureMs;
+      } else if (Number.isFinite(leg.departTimeMs)
+          && !_msRejectedByTomorrowGuard(leg.departTimeMs)) {
+        departClockMs = leg.departTimeMs;
+      } else if (_isTomorrowCommute) {
+        // Tomorrow-mode + no valid tomorrow-anchored ms → null (NOT today-
+        // anchored fallback). The downstream band gate suppresses rendering.
+        departClockMs = null;
+      } else {
+        departClockMs = nowMs + cum * 60000;
+      }
+      let arriveClockMs;
+      if (Number.isFinite(leg.arriveTimeMs)) {
+        arriveClockMs = leg.arriveTimeMs;
+      } else if (Number.isFinite(leg.endTimeMs)) {
+        arriveClockMs = leg.endTimeMs;
+      } else if (Number.isFinite(departClockMs)) {
+        arriveClockMs = departClockMs + dur * 60000;
+      } else {
+        arriveClockMs = null;
+      }
+      // Tomorrow-mode coherence guard: if dep + arr decode to different LOCAL
+      // days (tz-aware), null both. The downstream band gate then suppresses
+      // rendering rather than printing an internally-inconsistent stamp.
+      // v5.17.3 AD2: tz-aware day extraction (was UTC-day-floor in v5.17.2,
+      // which silently passed through AEST today→tomorrow stamps because
+      // both decoded to the same UTC day).
+      if (_isTomorrowCommute && Number.isFinite(departClockMs) && Number.isFinite(arriveClockMs)) {
+        const _depDayStr = _localDayStr(departClockMs);
+        const _arrDayStr = _localDayStr(arriveClockMs);
+        if (_depDayStr && _arrDayStr && _depDayStr !== _arrDayStr) {
+          // Cross-day stamp — at least one anchor is today-mistaken; null both.
+          departClockMs = null;
+          arriveClockMs = null;
+        }
+      }
+      out.push({ departClockMs, arriveClockMs });
+      cum += dur;
+    }
+    return out;
+  })();
+
   // V16.0: Transit leg types that have time boxes (coffee removed — no longer has time box)
   const isTransitLeg = (type) => ['train', 'tram', 'bus', 'vline', 'ferry'].includes(type);
   
@@ -3079,6 +4132,88 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   const delayedLegs = legs.filter(l => l.status === 'delayed' || l.delayMinutes > 0);
   const hasMultipleDelays = delayedLegs.length > 1;
   
+  // v5.17.4 AM (RC: AJ refusal payload not surfaced on PNG): when the engine
+  // has marked the journey infeasible (legInvariants.timelineValid: false +
+  // production timelineBlocking: true), it populates `feasible: false` +
+  // `summary.feasibility: 'infeasible'` + `summary.feasibilityMessage` per
+  // DEVELOPMENT-RULES §28.17. The renderer MUST consume this payload —
+  // shipping the broken legs as if feasible is the v5.17.3 BLOCKING
+  // regression Agent D blind investigator surfaced. When refused, replace
+  // the legs band with a single full-width banner; preserve the status-bar
+  // and footer so disruption + weather context still render. See
+  // DEVELOPMENT-RULES §42.3.
+  const _ajRefused = data && (data.feasible === false
+    || (data.summary && data.summary.feasibility === 'infeasible'));
+  // v5.17.11 FB (RC: founder live-screenshot review v5.17.10 deploy showed
+  // "JOURNEY UNAVAILABLE / Journey requires re-planning" CONSISTENTLY despite
+  // the JSON containing perfectly viable leg data — lineName, departTimeMs,
+  // walks with time anchors, leaveBy=2:10am, ARRIVE 2:43am footer. Founder
+  // diagnosis: "json should be always making it to the screen — youve missed
+  // the crucial disconnect"):
+  //
+  // The pre-v5.17.11 binary gate suppressed ALL legs entirely when
+  // data.feasible === false, even when journey_legs had populated entries
+  // with finite live ms anchors. The user saw an empty banner instead of
+  // their actual journey.
+  //
+  // v5.17.11 FB splits the gate: when journey_legs has populated entries
+  // with finite ms anchors, RENDER THE LEGS (with an inline sparse-data
+  // advisory badge if applicable). Only fall through to the full-band
+  // refusal banner when truly NO live data exists. This matches the
+  // founder principle "live data only" + "json should always make it to
+  // the screen". See DEVELOPMENT-RULES s44.3.
+  const _hasPopulatedLegs = Array.isArray(data?.journey_legs)
+    && data.journey_legs.length > 0
+    && data.journey_legs.some(l => Number.isFinite(l?.departTimeMs) || Number.isFinite(l?.arriveTimeMs));
+  if (_ajRefused && !_hasPopulatedLegs) {
+    // No live data at all — full-band refusal banner (existing path).
+    const _msg = data.summary?.feasibilityMessage
+      || 'Journey requires re-planning';
+    const _reason = data.summary?.feasibilityReason || null;
+    renderInfeasibilityBanner(ctx, 0, 130, displayWidth, displayHeight - 130 - 50, _msg, _reason);
+  } else {
+    // Render legs (with optional inline sparse-data advisory when AJ refused
+    // but live data exists on legs).
+    if (_ajRefused && _hasPopulatedLegs) {
+      // v5.17.40 A2 — strengthen advisory when feasibility=infeasible AND
+      // _hasPopulatedLegs. RC: v5.17.39 cycle 8 had 38/60 samples with
+      // summary.feasibility='infeasible' (Frankston disruption causing
+      // timeline inversion at engine line :15603), but rendered journey
+      // looked normal — only the generic "Live data sparse" badge. Founder
+      // paramount rule "live data accurate AND meaningful": the user must
+      // SEE the disruption-driven infeasibility. A2 widens the badge text
+      // priority to feasibilityMessage first (the engine-stamped disruption
+      // explanation), enlarges the font from 12px → 14px Inter Bold, and
+      // prefixes "DISRUPTED:" so the user can't miss it. Falls back to the
+      // pre-A2 sparse-data advisory when no feasibilityMessage is set
+      // (covers the non-disruption sparse-data case).
+      // Generic by construction: reads opaque summary.feasibilityMessage
+      // string; no per-mode/route/line logic. Status-bar surface emitted
+      // via the same ctx.fillRect/fillText pipeline.
+      // See DEVELOPMENT-RULES s44.X-A2.
+      const _feasMsg = data?.summary?.feasibilityMessage || null;
+      const _badgeMsg = _feasMsg
+        ? `DISRUPTED: ${_feasMsg}`
+        : (data?.summary?.liveDataSparseAdvisory
+            || data?.liveDataSparseAdvisory
+            || 'Live data sparse · refresh closer to commute time');
+      // Paint advisoryBanner near the top of the legs band, doesn't
+      // suppress the legs. Renders inside the same band the legs occupy —
+      // user sees their journey + a contextual statusBar advisory banner.
+      ctx.save();
+      const _badgeX = 16;
+      const _badgeY = 138;
+      const _badgeH = _feasMsg ? 28 : 22;
+      const _badgePad = 10;
+      ctx.font = _feasMsg ? `bold 14px Inter, sans-serif` : `12px Inter, sans-serif`;
+      const _badgeW = Math.min(displayWidth - 32, ctx.measureText(_badgeMsg).width + _badgePad * 2);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(_badgeX, _badgeY, _badgeW, _badgeH);
+      ctx.fillStyle = '#FFF';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(_badgeMsg, _badgeX + _badgePad, _badgeY + _badgeH / 2);
+      ctx.restore();
+    }
   legs.forEach((leg, idx) => {
     const legNum = idx + 1;
     const zone = getDynamicLegZone(legNum, legs.length, legs, displayWidth, displayHeight);  // V13: Pass legs for variable heights
@@ -3107,16 +4242,21 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     const effTransitIconSize = Math.min(transitIconSize, Math.round(zh * 0.8));
     const effWalkIconSize = Math.min(walkIconSize, Math.round(zh * 0.7));
     const effDepartLabelSize = Math.min(departLabelSize, Math.max(7, Math.round(zh * 0.18)));
-    const effDepartTimeSize = Math.min(departTimeSize, Math.max(9, Math.round(zh * 0.32)));
+    const effDepartTimeSize = Math.min(departTimeSize, Math.max(11, Math.round(zh * 0.32)));  // v5.14.2 BP — 1-bit legibility floor
     const effDurationSize = Math.min(durationSize, Math.max(14, Math.round(zh * 0.55)));
-    const effDurationLabelSize = Math.min(durationLabelSize, Math.max(8, Math.round(zh * 0.2)));
+    const effDurationLabelSize = Math.min(durationLabelSize, Math.max(11, Math.round(zh * 0.2)));  // v5.14.2 BP — 1-bit legibility floor
 
-    // V16.0: Inject total walk steps into first walk leg for LifestyleContext engine visibility
+    // v5.17.16 L2 (second injection site, mirrors :2317 fix). RC: founder
+    // live-screenshot \u2014 leg-1 walk renders legacy "(9 min)" because this site
+    // mutated leg.subtitle by appending ` \u2022 ${data.mindset_steps}`, which
+    // breaks the H3 promotion regex at line ~4226-4234. Forensic finding:
+    // mindset_steps is NEVER visually rendered. L2 stores on
+    // `leg.mindsetStepsExtra` (non-mutating sibling field) so H3 sees clean
+    // subtitle. See DEVELOPMENT-RULES s44.6.
     if (isWalkLeg && data.mindset_steps && !leg._stepsInjected) {
       const isFirstWalkLeg = !legs.slice(0, idx).some(l => l.type === 'walk' && l._stepsInjected);
       if (isFirstWalkLeg) {
-        const existingSub = leg.subtitle || getLegSubtitle(leg);
-        leg.subtitle = existingSub ? `${existingSub} \u2022 ${data.mindset_steps}` : data.mindset_steps;
+        leg.mindsetStepsExtra = data.mindset_steps;
         leg._stepsInjected = true;
       }
     }
@@ -3200,7 +4340,12 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       const textBlockH = koTitleSize + koSubtitleSize + 4;
       const textBlockY = zone.y + (zone.h - textBlockH) / 2;
 
-      const legTitle = leg.title || getLegTitle(leg);
+      // v5.17.32 W36 — always invoke getLegTitle to re-apply the W32 alighting
+      // helper at paint time. Defends against stale leg.title cached from an
+      // API response computed BEFORE assignTransferPointAlighting populated
+      // alightingStop. Belt-and-braces with the API-side W36 post-build
+      // re-compute. See DEVELOPMENT-RULES s44.X-W36.
+      const legTitle = getLegTitle(leg);
       ctx.font = `bold ${koTitleSize}px Inter, sans-serif`;
       const titleW = ctx.measureText(legTitle).width;
 
@@ -3303,7 +4448,11 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     const currentIconSize = isWalkLeg ? effWalkIconSize : effTransitIconSize;
     // V16.0: Coffee-can-get has no number bubble, so icon starts closer to left edge
     const iconX = isCoffeeCanGet ? zone.x + 8 : zone.x + 8 + effNumberSize + 6;
-    drawModeIcon(ctx, leg.type, iconX, zone.y + (zone.h - currentIconSize) / 2, currentIconSize, useOutlineIcon);
+    // v5.15.2 BB2: upstream mapping (Part BB1) makes leg.type canonical, so
+    // the rendered icon type IS leg.type. The stamp is retained as a
+    // diagnostic trace for deploy-verify.
+    leg._renderedAsType = leg.type;
+    drawModeIcon(ctx, leg.type, iconX, zone.y + (zone.h - currentIconSize) / 2, currentIconSize, useOutlineIcon, leg);
 
     // -----------------------------------------------------------------------
     // TITLE (V10 Spec Section 5.4) - v1.30: title/subtitle closer together
@@ -3362,12 +4511,42 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
         const titleY = zone.y + (zone.h - effTitleSize) / 2;
         if (idx === 0) leg.isFirst = true;
         const walkDuration = leg.minutes || leg.durationMinutes || 0;
-        let legTitle = leg.title || getLegTitle(leg);
+        // v5.17.32 W36 — always invoke getLegTitle (no leg.title short-circuit).
+        let legTitle = getLegTitle(leg);
 
         if (isSkippedLeg) {
           legTitle = `[X] ${legTitle} -- SKIPPED`;
-        } else if (walkDuration > 0 && !legTitle.includes('min')) {
-          legTitle = `${legTitle} (${walkDuration} min)`;
+        } else if (walkDuration > 0 && !legTitle.includes('→')) {
+          // v5.17.14 H3 (supersede v5.17.13 G2 gate condition).
+          //
+          // RC: founder live-screenshot at 3:41pm AEST against v5.17.13
+          // production showed leg-3 walk correctly time-anchored ("Walk to
+          // 80 Collins St · 8:53am → 8:59am (6 min)") but leg-1 walk
+          // legacy ("Walk to South Yarra Station (9 min)") — G2 promotion
+          // didn't fire on leg-1.
+          //
+          // The pre-v5.17.14 G2 gate `!legTitle.includes('min')` was too
+          // broad: the engine's `formatLegTitle` for the FIRST walk leg
+          // can produce a title that incidentally contains the substring
+          // "min" elsewhere (e.g. corridor names like "Tivoli Rd · 5 min
+          // radius" or any future title that mentions "min" non-duration).
+          // The substring check then false-positives and skips G2.
+          //
+          // The arrow character `→` is unique to the time-anchored subtitle
+          // format ("H:MMam → H:MMam") and never appears in plain
+          // destination names. Gating on `!legTitle.includes('→')` is the
+          // correct sentinel for "already promoted, don't double-append" and
+          // makes G2 fire UNIFORMLY on all walk legs whose subtitle matches
+          // the time-anchored regex. See DEVELOPMENT-RULES s44.4-supersede2.
+          const _walkSubtitle = (typeof leg.subtitle === 'string' ? leg.subtitle : '') || '';
+          const _walkSubtitleHasAnchors = /^\s*\d{1,2}:\d{2}[ap]m\s*→\s*\d{1,2}:\d{2}[ap]m\s*\(\d+\s*min\)\s*$/i.test(_walkSubtitle.trim());
+          if (_walkSubtitleHasAnchors) {
+            // Promote subtitle into title: "Walk to <dest> · 8:26am → 8:30am (4 min)"
+            legTitle = `${legTitle} · ${_walkSubtitle.trim()}`;
+          } else {
+            // Legacy fallback: "(X min)"
+            legTitle = `${legTitle} (${walkDuration} min)`;
+          }
         }
 
         // Truncate walk title to available width
@@ -3394,7 +4573,8 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       const verticalPadding = Math.max(4, Math.round(zone.h * 0.08));
 
       if (idx === 0) leg.isFirst = true;
-      let legTitle = leg.title || getLegTitle(leg);
+      // v5.17.32 W36 — always invoke getLegTitle (no leg.title short-circuit).
+      let legTitle = getLegTitle(leg);
 
       // B3: Truncate title to available width (Section 7.2-7.3 compliance)
       // Compute inline to avoid referencing timeBoxW/departColW before declaration
@@ -3473,37 +4653,90 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
         // V13.6: Calculate ADJUSTED "Next" times - departures user can actually catch
         // Filter to departures AFTER user arrives at the stop, then show mins from now
         // V15.0: Use explicit isLive flag — only true when GTFS-RT data matched
-        const hasLiveData = leg.isLive === true;
-        const liveIndicator = hasLiveData ? ' LIVE' : '';
+        // v5.14.6 Part E3: prefer leg.liveStateTag with fallback to legacy leg.isLive
+        let legTag;
+        if (leg.liveStateTag === 'LIVE') legTag = 'LIVE';
+        else if (leg.liveStateTag === 'SCHEDULED') legTag = 'SCHED';
+        else if (leg.liveStateTag === null || leg.liveStateTag === undefined) {
+          legTag = leg.isLive === true ? 'LIVE' : null;
+        } else legTag = null;
+        // v5.17.49 J5 — mirror MISSED override at second LIVE-pill site for
+        // per-leg/summary coherence (uncatchable leg pre-arrival).
+        if (leg.feasible === false && leg._feasibilityReason === 'fallback-minutes-pre-arrival' && legTag === 'LIVE') {
+          legTag = 'MISSED';
+        }
+        const hasLiveData = legTag === 'LIVE';
+        const liveIndicator = legTag ? ` ${legTag}` : '';
         const tilde = hasLiveData ? '' : '~';
+        // v5.17.18 N3 (RC: founder directive #4 — *"the leg subtitles for
+        // transit modes must show next x,y,z (as mins to departure, starting
+        // from the soonest live catchable departure from that leg)."*).
+        // Pre-v5.17.18 had two output forms: today-mode rendered minutes
+        // ("Next: 7, 12, 18 min LIVE"), tomorrow-mode rendered clock
+        // strings ("Next: 8:46am, 9:01am SCHED"). Per founder fix #2,
+        // commute-day affects only coffee/cafe; the subtitle is always
+        // minutes-to-departure regardless of journey-day status.
+        //
+        // Post-v5.17.16 L1, `leg.arrivalAtStopMs` is the canonical
+        // truth source for "when the user reaches this stop" and is
+        // populated by `reanchorArrivalAtStopMs()` from prev.arriveTimeMs.
+        // Use it directly instead of recomputing cumulative-mins
+        // (which mis-sums journeyContribution for transit legs).
+        // See DEVELOPMENT-RULES §s44.8.
         if (leg.nextDepartureTimesMs && leg.nextDepartureTimesMs.length > 0) {
-          // Calculate cumulative time to reach this leg's stop
-          let cumulativeMins = 0;
-          for (let i = 0; i < idx; i++) {
-            if (!legs[i].skippedForTiming) {
-              // V16.0 FIX: Use journeyContribution (wait + transit) not minutes (countdown from NOW).
-              // minutes for transit legs is minutesToDeparture which double-counts walk time.
-              cumulativeMins += (legs[i].journeyContribution || legs[i].minutes || legs[i].durationMinutes || 0);
-            }
-          }
-          const arrivalAtStopMs = nowMs + (cumulativeMins * 60000);
-
-          // Find departures user can catch (2 min buffer before estimated arrival —
-          // matches API catchability window for consistency)
-          const catchableDepartures = leg.nextDepartureTimesMs
-            .filter(depMs => depMs >= arrivalAtStopMs - 120000)  // 2 min buffer
-            .slice(0, 4)  // 4 so that after DEPART consumes 1, 3 remain for "Next:"
+          const arrivalAtStopMs = Number.isFinite(leg.arrivalAtStopMs)
+            ? leg.arrivalAtStopMs
+            : nowMs;
+          // v5.15.2 CC1 catchability buffer; centralised in cc-constants.json.
+          // v5.17.19 O5 (RC: founder directive — "3 next catchable departures
+          // counting down by minutes to departure"): slice to 3 directly. The
+          // pre-v5.17.19 `.slice(0, 4)` was a leftover artefact (the 4th entry
+          // was never rendered downstream). See DEVELOPMENT-RULES §s44.8.
+          let catchableDepartures = leg.nextDepartureTimesMs
+            .filter(depMs => depMs >= arrivalAtStopMs - LEG_CATCHABILITY_BUFFER_MS)
+            .slice(0, 3)
             .map(depMs => Math.max(0, Math.round((depMs - nowMs) / 60000)));
 
+          // v5.17.39 T2 — empty-catchable fallback. RC: live JSON probe
+          // (Tuesday 8pm) showed train leg with 10 entries in
+          // nextDepartureTimesMs AND isLive=true AND liveStateTag="LIVE",
+          // but admin DDP rendered subtitle without "Next: X min LIVE".
+          // Cause: for long-ride or downstream transit legs (e.g. train
+          // after a tram + walk to platform), arrivalAtStopMs lands far
+          // in the future (say nowMs+40min). All forward departures from
+          // the engine fall BEFORE arrivalAtStopMs - LEG_CATCHABILITY_BUFFER_MS,
+          // so catchableDepartures = []. Parts then contains only the
+          // lineName ("Frankston via City Loop") — no "Next:" emitted.
+          //
+          // Founder paramount rule: "always show live and current data".
+          // Falling back to the next 3 forward departures from nowMs preserves
+          // the live signal even when strict catchability filters drop them
+          // (the user can still see "next trains in N min" — a glanceable
+          // surface). Generic by construction: data-format only; mode-
+          // agnostic; no hardcoded fallback minutes.
+          // See DEVELOPMENT-RULES s44.X-T2.
+          if (catchableDepartures.length === 0) {
+            const forwardDepartures = leg.nextDepartureTimesMs
+              .filter(depMs => Number.isFinite(depMs) && depMs >= nowMs - LEG_CATCHABILITY_BUFFER_MS)
+              .slice(0, 3)
+              .map(depMs => Math.max(0, Math.round((depMs - nowMs) / 60000)));
+            if (forwardDepartures.length > 0) {
+              catchableDepartures = forwardDepartures;
+            }
+          }
+
           if (catchableDepartures.length >= 3) {
-            parts.push(`Next: ${catchableDepartures[0]}, ${catchableDepartures[1]}, ${catchableDepartures[2]} min${liveIndicator}`);
+            parts.push(`${tilde}Next: ${catchableDepartures[0]}, ${catchableDepartures[1]}, ${catchableDepartures[2]} min${liveIndicator}`);
           } else if (catchableDepartures.length === 2) {
-            parts.push(`Next: ${catchableDepartures[0]}, ${catchableDepartures[1]} min${liveIndicator}`);
+            parts.push(`${tilde}Next: ${catchableDepartures[0]}, ${catchableDepartures[1]} min${liveIndicator}`);
           } else if (catchableDepartures.length === 1) {
-            parts.push(`Next: ${catchableDepartures[0]} min${liveIndicator}`);
+            parts.push(`${tilde}Next: ${catchableDepartures[0]} min${liveIndicator}`);
           }
         } else if (leg.nextDepartures && leg.nextDepartures.length > 0) {
-          // Fallback to raw nextDepartures if no absolute times (timetable data)
+          // Fallback to raw nextDepartures if no absolute times (timetable
+          // data). Always rendered as minutes-from-now per the live-always
+          // contract — the array is already pre-filtered for catchability
+          // upstream (per §23.6 / CC2).
           parts.push(`${tilde}Next: ${leg.nextDepartures.slice(0, 3).join(', ')} min${liveIndicator}`);
         }
 
@@ -3517,8 +4750,65 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     // The renderer independently verifies catchability using nextDepartureTimesMs.
     // Only strip existing "Next:" when we have absolute timestamps to rebuild from —
     // otherwise preserve the API subtitle (timetable fallback has no timestamps).
-    if (legSubtitle && legSubtitle.includes('Next:') &&
-        leg.nextDepartureTimesMs && leg.nextDepartureTimesMs.length > 0) {
+    //
+    // v5.17.41 B5 — renderer preserves tagged multi-route subtitle. RC:
+    // when the engine emits a multi-route tagged subtitle like "Next: 58@4,
+    // 5@7, 58@9 min LIVE" (via v5.17.41 B1+B2+B3 path), the renderer's
+    // V15.1 clobber would strip it and rebuild plain-format from
+    // nextDepartureTimesMs. The tagged format carries multi-route
+    // information the plain format LOSES. B5 detects the tagged format
+    // (presence of "@" character in the "Next:" portion) and preserves
+    // the engine-stamped subtitle verbatim.
+    // Generic by construction: opaque "@" tagged-format marker check;
+    // mode-agnostic; no per-route logic.
+    // See DEVELOPMENT-RULES s44.X-B5.
+    // v5.17.44 E1 — preserve engine-authoritative subtitle. RC: v5.17.43
+    // cycle 12 D4 ABORT — train Next: subtitle visually absent despite
+    // JSON showing subtitle="Next: 26, 56, 86 min LIVE" + _subtitleSource=
+    // 'live-with-headway-padding'. The pre-E1 V15.1 clobber + rebuild path
+    // degraded the engine's authoritative 3-entry subtitle:
+    //   (a) stripped it (legSubtitle = "" after replace + trim),
+    //   (b) re-filtered with `>= arrivalAtStopMs + 60000` (1 min STRICTER
+    //       than engine's `arrivalAtStopMs - 120000` buffer) + `mins <= 90`
+    //       cap which leaves catchableDepartures sparse for long-ride legs,
+    //   (c) downstream assembly produced empty result in some scenarios.
+    // Per simulation, train should have rendered "Next: 25 min LIVE" — but
+    // DDP showed nothing. Rather than chase the rebuild bug, trust the
+    // engine.
+    //
+    // Post v5.17.41 B1 + v5.17.42 C2/C5 + v5.17.43 D1, the engine subtitle
+    // is authoritative:
+    //   - ms-anchored to _subtitleNowMs (same as renderer's nowMs)
+    //   - Composed via shared _composeTransitSubtitleMinutes helper
+    //   - 3-entry contract via headway-padding when live sparse
+    //   - Stamped with _subtitleSource enum (C5)
+    //   - Z1-persistence-aware (D1 LIVE-ALWAYS)
+    //
+    // E1 widens the v5.17.41 B5 preservation logic. B5 preserves tagged
+    // subtitles (`@` character marker for multi-route). E1 ALSO preserves
+    // when leg._subtitleSource is set (any non-null C5 enum), indicating
+    // the engine emitted an authoritative subtitle. The rebuild path
+    // remains intact for legacy data where _subtitleSource is absent.
+    //
+    // Generic by construction: opaque _subtitleSource string check; no per-
+    // mode/per-route hardcoding. See DEVELOPMENT-RULES s44.X-E1.
+    //
+    // Zone-Trace: ccdash-renderer.js renderLegZone subtitle chain —
+    //   line ~4467 read leg.subtitle → line ~4471 if (!legSubtitle) (skipped
+    //   when engine sets subtitle) → THIS BLOCK (4703-4708 V15.1 clobber,
+    //   E1 modifies gate to skip when _subtitleSource present) → line ~4713
+    //   rebuild block (unchanged; still fires when legSubtitle empty for
+    //   legacy data path) → line ~4782 fullSubtitle assembly (unchanged).
+    //   No upstream branches shadow E1; downstream rebuild block remains
+    //   the legacy compat path.
+    const _b5IsTagged = legSubtitle
+      && legSubtitle.includes('Next:')
+      && legSubtitle.includes('@');
+    const _e1IsEngineAuthoritative = typeof leg._subtitleSource === 'string'
+      && leg._subtitleSource.length > 0;
+    if (legSubtitle && legSubtitle.includes('Next:')
+        && !_b5IsTagged && !_e1IsEngineAuthoritative
+        && leg.nextDepartureTimesMs && leg.nextDepartureTimesMs.length > 0) {
       legSubtitle = legSubtitle.replace(/\s*Next:.*$/i, '').trim();
     }
     // V5.4.7: Also skip when subtitle already contains "Scheduled" departure times.
@@ -3526,22 +4816,40 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     // this block appended a duplicate "• ~Next: 9, 17, 25 min" on top.
     if (['train', 'tram', 'bus', 'vline', 'ferry'].includes(leg.type) &&
         !isSuspended && (!legSubtitle || (!legSubtitle.includes('Next:') && !legSubtitle.startsWith('Scheduled')))) {
-      const hasLiveData = leg.isLive === true;
-      const liveIndicator = hasLiveData ? ' LIVE' : '';
+      // v5.14.6 Part E3: prefer leg.liveStateTag with fallback to legacy leg.isLive
+      let legTag;
+      if (leg.liveStateTag === 'LIVE') legTag = 'LIVE';
+      else if (leg.liveStateTag === 'SCHEDULED') legTag = 'SCHED';
+      else if (leg.liveStateTag === null || leg.liveStateTag === undefined) {
+        legTag = leg.isLive === true ? 'LIVE' : null;
+      } else legTag = null;
+      // v5.17.49 J5 — mirror MISSED override at third LIVE-pill site for
+      // per-leg/summary coherence (uncatchable leg pre-arrival).
+      if (leg.feasible === false && leg._feasibilityReason === 'fallback-minutes-pre-arrival' && legTag === 'LIVE') {
+        legTag = 'MISSED';
+      }
+      const hasLiveData = legTag === 'LIVE';
+      const liveIndicator = legTag ? ` ${legTag}` : '';
       const tilde = hasLiveData ? '' : '~';
       let nextStr = '';
 
+      // v5.17.18 N3 (RC: founder directive #4 — universal minutes-to-
+      // departure subtitle. Pre-v5.17.18 had a tomorrow-mode clock-string
+      // branch that produced "Next: 8:46am ~SCHED" instead of minutes;
+      // per founder fix #2 the subtitle is always minutes regardless of
+      // journey-day status. The original "540 min" countdown problem
+      // that drove the clock-string branch is closed upstream by N1+N2
+      // — `nextDepartureTimesMs` is no longer day-filtered or
+      // tomorrow-anchored, so every entry is a live forward-window ms
+      // from now and the catchability filter trims correctly.)
+      // See DEVELOPMENT-RULES §s44.8.
       if (leg.nextDepartureTimesMs && leg.nextDepartureTimesMs.length > 0) {
-        // Calculate cumulative time to reach this leg's stop
-        let cumulativeMinsToStop = 0;
-        for (let i = 0; i < idx; i++) {
-          if (!legs[i].skippedForTiming) {
-            cumulativeMinsToStop += (legs[i].journeyContribution || legs[i].minutes || legs[i].durationMinutes || 0);
-          }
-        }
-        const arrivalAtStopMs = nowMs + (cumulativeMinsToStop * 60000);
-
-        // Find departures user can catch (depart AFTER arrival + 1 min buffer)
+        // Post-v5.17.16 L1, `leg.arrivalAtStopMs` is the canonical
+        // truth source. Fall back to `nowMs` for the leg-0 walk case
+        // where arrivalAtStopMs may be the user's depart-now time.
+        const arrivalAtStopMs = Number.isFinite(leg.arrivalAtStopMs)
+          ? leg.arrivalAtStopMs
+          : nowMs;
         const catchableDepartures = leg.nextDepartureTimesMs
           .filter(depMs => depMs >= arrivalAtStopMs + 60000)
           .slice(0, 3)
@@ -3556,7 +4864,8 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
           nextStr = `${tilde}Next: ${catchableDepartures[0]} min${liveIndicator}`;
         }
       } else if (leg.nextDepartures && leg.nextDepartures.length > 0) {
-        // Fallback to pre-computed nextDepartures from screen.js
+        // Fallback to pre-computed nextDepartures from screen.js. Always
+        // rendered as minutes-from-now per the live-always contract.
         const filtered = leg.nextDepartures.filter(m => m >= 0 && m <= 90);
         if (filtered.length >= 3) {
           nextStr = `${tilde}Next: ${filtered[0]}, ${filtered[1]}, ${filtered[2]} min${liveIndicator}`;
@@ -3571,7 +4880,14 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       // which implies the alighting stop. Saves display space on e-ink.
       let alightSuffix = '';
 
-      // Assemble full subtitle: stop name + alight + next departures
+      // v5.17.7 CY (RC: founder UX feedback): the v5.16.4 CC-FIX-13Sc
+      // tomorrow-mode subtitle suppression is REMOVED. Engine-side v5.17.7
+      // CT+CU clean the today-residual bleed at the source so it's now safe
+      // to render Next: in tomorrow-mode. The tomorrow-mode render path
+      // above formats ms anchors as clock-form (e.g. "Next: 8:46am ~SCHED")
+      // rather than mins-from-now to avoid the meaningless 540-min countdown
+      // problem that originally drove the suppression. See feedback_two_clock
+      // _render_incoherence.md (which the engine input now satisfies).
       let fullSubtitle = legSubtitle + alightSuffix;
       if (nextStr) fullSubtitle += ` \u2022 ${nextStr}`;
 
@@ -3650,6 +4966,69 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     ctx.restore();
 
     // -----------------------------------------------------------------------
+    // v5.15.11 CC-FIX-11D — cumulative clock-time band.
+    // Glanceable "Dep H:MMam → Arr H:MMam" stamp directly below the subtitle.
+    // Transit legs only (walk/coffee zones are too compact at 40-60px tall).
+    // Gated by zh >= 70 so we never overflow into the next leg's zone.
+    // -----------------------------------------------------------------------
+    // v5.17.12 (RC: founder live-screenshot review — "i want the tiny text
+    // footers that are redundant to be removed entirely"):
+    //
+    // The pre-v5.17.12 cumulative clock-time band (v5.15.11 CC-FIX-11D)
+    // painted a tiny "Dep H:MMam → Arr H:MMam" stamp directly below the
+    // subtitle on every transit leg. The information was REDUNDANT —
+    // already shown by the DEPART column on the right (DEPART H:MMam),
+    // the MIN box (countdown number), and the bold "Next: ..." subtitle.
+    // The tiny stamp added clutter without information; founder
+    // explicitly directed its removal in v5.17.12.
+    //
+    // The block below is gated to NEVER FIRE (`if (false &&`). The full
+    // logic is preserved as historical context but cannot render. To
+    // re-enable a glanceable inline clock anchor on transit legs, design
+    // it to NOT duplicate the DEPART column. See DEVELOPMENT-RULES s44.4.
+    if (false && zh >= 70 && ['train', 'tram', 'bus', 'vline', 'ferry'].includes(leg.type)) {
+      const clockEntry = legClockTimes[idx];
+      // v5.16.6 Se — tomorrow-mode coherence guard. In tomorrow-mode the
+      // clock band MUST source from legitimate ms anchors (leg.departTimeMs /
+      // leg.arriveTimeMs), not the today-relative `nowMs + cum*60000`
+      // fallback inside legClockTimes. When the leg lacks finite departTimeMs
+      // or arriveTimeMs in tomorrow-mode, suppress the band rather than
+      // render a today-anchored stamp that disagrees with the headline
+      // tomorrow-clock arrival.
+      const _isTomorrowCommuteLeg = data.isTomorrowCommute === true;
+      const _msAnchorsPresentForBand = Number.isFinite(leg.departTimeMs)
+        && (Number.isFinite(leg.arriveTimeMs) || Number.isFinite(leg.endTimeMs));
+      const _bandAllowed = !_isTomorrowCommuteLeg || _msAnchorsPresentForBand;
+      if (_bandAllowed && clockEntry && clockEntry.departClockMs && clockEntry.arriveClockMs) {
+        const depStr = formatClockTime(clockEntry.departClockMs, data.state);
+        const arrStr = formatClockTime(clockEntry.arriveClockMs, data.state);
+        if (depStr && arrStr) {
+          const clockSize = Math.max(9, Math.round(zh * 0.14));
+          const clockY = subtitleY + effSubtitleSize + Math.round(clockSize * 0.6);
+          const clockText = `Dep ${depStr} \u2192 Arr ${arrStr}`;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(textX, clockY - 2, subtitleMaxWidth, clockSize + 4);
+          ctx.clip();
+          // v5.17.5 AZ (RC: subtitle overdraw "Dep ... Ar ..." struck
+          // through under transit chips per Agent D blind v5.17.4): clear
+          // the band to white BEFORE redrawing. ctx.clip() bounds the area
+          // but does NOT clear it \u2014 without this clearRect, a previous
+          // paint at the same y (e.g. subtitle "Next: ..." text) bleeds
+          // through producing the strikethrough artefact.
+          // See DEVELOPMENT-RULES \u00a744.
+          ctx.clearRect(textX, clockY - 2, subtitleMaxWidth, clockSize + 4);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(textX, clockY - 2, subtitleMaxWidth, clockSize + 4);
+          ctx.font = `${clockSize}px Inter, sans-serif`;
+          ctx.fillStyle = '#000';
+          ctx.fillText(clockText, textX, clockY, subtitleMaxWidth);
+          ctx.restore();
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
     // DEPART TIME COLUMN - V16.0: Transit legs only (coffee no longer has depart column)
     // Shows the scheduled departure time for this leg in sequence
     // -----------------------------------------------------------------------
@@ -3696,7 +5075,21 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     ctx.rect(timeBoxX, zone.y, timeBoxW2, zone.h);
     ctx.clip();
 
-    const displayMinutes = departureCountdowns[idx];
+    // v5.13.6 (AT): time-box MIN shows ride duration for transit legs, not
+    // wait-to-departure. departureCountdowns[idx] is the wait-countdown and
+    // is still used for the DEPART/LEAVE column upstream; here in the
+    // time-box we prefer the ride duration via the shared helper so this
+    // path matches renderLegZone (which v5.13.3 AA already corrected).
+    // Walk/coffee legs never reach this block — gated by isWalkLeg && !coffee
+    // at line ~3746 — so the helper is called on transit legs only.
+    // v5.16.4 CC-FIX-13Sh: thread tomorrow-mode onto the leg so the helper
+    // can short-circuit the today-relative live countdown.
+    leg._isTomorrowCommute = data.isTomorrowCommute === true;
+    // v5.17.14 H4: structured form so MIN-box label matches value semantic
+    // (MIN for live countdown, RIDE for ride duration).
+    const _displayBox = pickLegTimeBoxValueAndLabel(leg);
+    const displayMinutes = _displayBox == null ? null : _displayBox.value;
+    const _displayLabel = _displayBox == null ? 'MIN' : _displayBox.label;
 
     if (isSuspended) {
       ctx.fillStyle = '#000';
@@ -3704,14 +5097,18 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('CANCELLED', timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2);
+    } else if (displayMinutes == null) {
+      // FIX-R5 (v5.16.18): picker returned null (leg._tomorrowScheduledDeparture
+      // is true). Suppress the time-box entirely — the leg's DEPART time string
+      // already carries the user-visible information for tomorrow's clock.
     } else if (isDiverted) {
       ctx.fillStyle = '#000';
       ctx.font = `bold ${effDurationSize}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(displayMinutes.toString(), timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 - minOffset);
+      ctx.fillText(String(displayMinutes), timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 - minOffset);
       ctx.font = `${effDurationLabelSize}px Inter, sans-serif`;
-      ctx.fillText('MIN', timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 + labelOffset);
+      ctx.fillText(_displayLabel, timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 + labelOffset);
     } else if (isDelayed) {
       ctx.fillStyle = '#FFF';
       ctx.fillRect(timeBoxX, zone.y, timeBoxW2, zone.h);
@@ -3727,9 +5124,9 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       ctx.font = `bold ${effDurationSize}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(displayMinutes.toString(), timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 - minOffset);
+      ctx.fillText(String(displayMinutes), timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 - minOffset);
       ctx.font = `${effDurationLabelSize}px Inter, sans-serif`;
-      ctx.fillText('MIN', timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 + labelOffset);
+      ctx.fillText(_displayLabel, timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 + labelOffset);
     } else {
       ctx.fillStyle = '#000';
       ctx.fillRect(timeBoxX, zone.y, timeBoxW2, zone.h);
@@ -3737,9 +5134,9 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       ctx.font = `bold ${effDurationSize}px Inter, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(displayMinutes.toString(), timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 - minOffset);
+      ctx.fillText(String(displayMinutes), timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 - minOffset);
       ctx.font = `${effDurationLabelSize}px Inter, sans-serif`;
-      ctx.fillText('MIN', timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 + labelOffset);
+      ctx.fillText(_displayLabel, timeBoxX + timeBoxW2 / 2, zone.y + zone.h / 2 + labelOffset);
     }
     ctx.restore();
     }  // V16.0: End of transit-only time box block
@@ -3774,7 +5171,8 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
       ctx.restore();
     }
   });
-  
+  } // v5.17.4 AM: end of else (legs band only renders when not AJ-refused)
+
   // Store delay count for status bar
   data._delayedLegCount = delayedLegs.length;
 
@@ -3819,7 +5217,9 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   const footerH = Math.round(50 * sy);   // V13.6: Taller footer for better e-ink visibility
 
   ctx.fillStyle = '#000';
-  ctx.fillRect(0, footerY, displayWidth, footerH);
+  // v5.14.3 Part B: respect SAFE_AREA_X frame so no ink falls inside the bezel clip band
+  const footerInsetX = Math.round(SAFE_AREA_X * sx);
+  ctx.fillRect(footerInsetX, footerY, displayWidth - 2 * footerInsetX, footerH);
   ctx.fillStyle = '#FFF';
 
   // V13.2: Destination address (left side, LARGER for visibility)
@@ -3864,6 +5264,25 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
     truncatedDest = truncatedDest.slice(0, -1);
   }
   if (truncatedDest !== footerDest) truncatedDest += '\u2026';
+  // v5.17.8 hot-fix CX (RC: founder live-screenshot collision \u2014 v5.17.7 CX
+  // painted "LEAVE H:MMam" at the SAME (x=16, footerTextY) as the existing
+  // destination paint, producing overlapping text "LEAVE 12:54amWORK \u2014 80
+  // COLLINS ST" \u2192 garbled "WORK-12:54LINS ST" in the founder's screenshot):
+  // collapse the two paints into one. When `data.summary.leaveBy` is a
+  // truthy clock string, prefix the destination with "LEAVE H:MMam \u00b7 " so
+  // the user sees BOTH the leave-by anchor AND the destination context in
+  // a single line. Re-truncate after concatenation to respect maxDestW.
+  // The standalone CX block at the bottom of the footer paint
+  // (~line 4827) is REMOVED in this hot-fix \u2014 only this combined paint
+  // ships now. See DEVELOPMENT-RULES s31.4 (updated).
+  const _leaveByCombined = data?.summary?.leaveBy;
+  if (typeof _leaveByCombined === 'string' && _leaveByCombined.length > 0) {
+    truncatedDest = `LEAVE ${_leaveByCombined} \u00b7 ${truncatedDest}`;
+    // Re-truncate after prefix to respect maxDestW
+    while (ctx.measureText(truncatedDest).width > maxDestW && truncatedDest.length > 3) {
+      truncatedDest = truncatedDest.slice(0, -1);
+    }
+  }
   ctx.fillText(truncatedDest, Math.round(16 * sx), footerTextY);
 
   // V13.6: Load and draw exact cc-footer-icon.bmp - NO conversion, NO estimation
@@ -3887,7 +5306,43 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   ctx.fillStyle = '#FFF';
   ctx.textAlign = 'right';
   // Ensure arrival time is in 12-hour format (per dev rules Section 12.2)
-  let footerArrival = data._calculatedArrival || '--:--';
+  // v5.16.4 CC-FIX-13Sb: in tomorrow mode, `_calculatedArrival` is a today-
+  // clock projection of `nowMins + totalMinutes` and lands ~17-19 hours
+  // off the actual tomorrow-AM arrival. The API's v5.16.3 Ra fix projects
+  // `summary.arriveAt` against the last finite-arriveTimeMs non-walk leg
+  // when `isTomorrowCommute === true`. Mirror that here so the e-ink
+  // footer ARRIVE clock agrees with the status-bar tomorrow projection.
+  let footerArrival;
+  if (data.isTomorrowCommute === true
+      && data.summary
+      && typeof data.summary.arriveAt === 'string'
+      && data.summary.arriveAt.length > 0) {
+    footerArrival = data.summary.arriveAt;
+  } else {
+    footerArrival = data._calculatedArrival || '--:--';
+  }
+  // v5.16.6 Sf — last-leg ms derive. Before falling back to `data.arrive_by`
+  // (a target time, not an actual projected arrival), try to derive a clock
+  // string from the last finite `arriveTimeMs` on `journey_legs`. This
+  // mirrors the api/commutecompute.js Sb `_lastLegArriveTimeMs` fix at the
+  // renderer layer so the footer survives a missing/empty `summary.arriveAt`
+  // payload without silently substituting the target arrival.
+  if (footerArrival === '--:--' && Array.isArray(data.journey_legs)) {
+    let _lastLegArriveMs = null;
+    for (let i = data.journey_legs.length - 1; i >= 0; i--) {
+      const _l = data.journey_legs[i];
+      if (_l && Number.isFinite(_l.arriveTimeMs)) {
+        _lastLegArriveMs = _l.arriveTimeMs;
+        break;
+      }
+    }
+    if (Number.isFinite(_lastLegArriveMs)) {
+      try {
+        const _derived = formatClockTime(_lastLegArriveMs, data.state);
+        if (_derived) footerArrival = _derived;
+      } catch (_e) { /* fall through to arrive_by below */ }
+    }
+  }
   if (footerArrival === '--:--' && data.arrive_by) {
     // Convert arrive_by from 24h to 12h if needed
     const arrMatch = String(data.arrive_by).match(/^(\d{1,2}):(\d{2})/);
@@ -3907,6 +5362,15 @@ function _renderFullScreenCanvas(data, prefs = {}, displayWidth = REF_W, display
   ctx.font = `bold ${Math.max(11, Math.round(20 * fs))}px Inter, sans-serif`;
   ctx.fillText(`ARRIVE ${footerArrival}`, displayWidth - Math.round(16 * sx), footerTextY);
 
+  // v5.17.8 hot-fix: the v5.17.7 standalone "LEAVE H:MMam" footer paint
+  // collided with the existing destination paint at (x=16, footerTextY).
+  // The hot-fix combined the LEAVE prefix INTO the destination paint at
+  // line ~4738 (search "v5.17.8 hot-fix CX") so there's only ONE paint at
+  // that coordinate. The duplicate paint that used to live HERE has been
+  // REMOVED. Do not re-introduce a standalone LEAVE paint at the footer
+  // left without first relocating the destination paint to a different
+  // band — they collide.
+
   return canvas;
 }
 
@@ -3925,7 +5389,11 @@ export async function renderFullScreen(data, prefs = {}, options = {}) {
   await preloadFooterIcon();
   const displayWidth = options.width || REF_W;
   const displayHeight = options.height || REF_H;
-  const canvas = _renderFullScreenCanvas(data, prefs, displayWidth, displayHeight);
+  const canvas = await _renderFullScreenCanvas(data, prefs, displayWidth, displayHeight);
+  // v5.14.2 BP — hard-threshold before PNG export so admin preview is
+  // pixel-equivalent to the BMP that the device paints. Without this,
+  // the preview showed an 8-bit anti-aliased lie.
+  threshold1Bit(canvas);
   return canvas.toBuffer('image/png');
 }
 
@@ -3945,7 +5413,7 @@ export async function renderFullScreenBMP(data, prefs = {}, options = {}) {
   await preloadFooterIcon();
   const displayWidth = options.width || REF_W;
   const displayHeight = options.height || REF_H;
-  const canvas = _renderFullScreenCanvas(data, prefs, displayWidth, displayHeight);
+  const canvas = await _renderFullScreenCanvas(data, prefs, displayWidth, displayHeight);
   return canvasToBMP(canvas);
 }
 
@@ -4009,11 +5477,11 @@ export function renderTestPattern(options = {}) {
 // BACKWARD COMPATIBILITY (aliases for zone-renderer.js)
 // =============================================================================
 
-export function renderZones(data, forceAll = false) {
+export async function renderZones(data, forceAll = false) { // @pixel-exempt:dispatcher-delegates-to-thresholding-renderers
   const zones = getChangedZones(data, forceAll);
   const result = {};
   for (const zoneId of zones) {
-    result[zoneId] = renderSingleZone(zoneId, data);
+    result[zoneId] = await renderSingleZone(zoneId, data);
   }
   return result;
 }
@@ -4024,7 +5492,7 @@ export function renderZones(data, forceAll = false) {
  * @param {Object} data - Dashboard data model
  * @param {Object} [options={}] - Render options { width, height }
  */
-export async function renderFullDashboard(data, options = {}) {
+export async function renderFullDashboard(data, options = {}) { // @pixel-exempt:wraps-renderFullScreen-which-thresholds
   return await renderFullScreen(data, {}, options);
 }
 

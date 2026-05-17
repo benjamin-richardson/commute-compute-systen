@@ -64,6 +64,10 @@ Here is what no other commuter tool provides:
 
 - **Single-glance intelligence on e-ink.** The entire commute -- departure countdowns, weather preparation, coffee feasibility, journey confidence, sleep optimisation, and alternative transport costs -- rendered as one image. Readable from across a room.
 
+- **Cumulative clock-time timeline on every leg card.** Each transit leg shows both a relative countdown ("Next: 4, 12 min") and absolute clock-time stamps ("Dep 8:36am → Arr 8:52am") derived from millisecond-truth fields. The full journey reads forward in time across legs so the commuter can plan without mental arithmetic.
+
+- **Stable journey selection inside a 5-minute window.** A route-selection lock anchors the chosen journey shape, route identifiers, and per-leg minute contributions for 5 minutes — preventing the dashboard from flipping between alternative routes mid-commute. The lock refuses to anchor under weak transit identity, so the natural cascade always provides a fresh pick when the lock cannot guarantee stability.
+
 - **Five interconnected intelligence engines.** CommuteCompute&#8482;, DepartureConfidence™, LifestyleContext™, SleepOptimiser™, and AltTransit™ work together. A weather change affects clothing suggestions, walking speed estimates, coffee feasibility, and confidence scoring simultaneously. They do not operate in isolation.
 
 - **Sleep optimisation for next-day commute readiness.** No other transit tool calculates your optimal bedtime and alarm time based on tomorrow's journey duration, your wake routine, and desired sleep hours.
@@ -135,9 +139,9 @@ The pipeline runs entirely serverless on Vercel. The device fetches a pre-render
 
 All five engines operate under the CommuteCompute&#8482; umbrella. They share data, influence each other, and produce a unified commute intelligence model.
 
-### 1. CommuteCompute&#8482; Engine (v4.2)
+### 1. CommuteCompute&#8482; Engine (v)
 
-Multi-state GTFS-RT support (VIC/NSW/QLD live data, SA/WA/TAS/NT/ACT timetable fallback). Core journey orchestration with coordinate-based stop detection across all Australian capital cities, runtime line verification, real-time multi-modal planning, and Melbourne Metro Tunnel compliance.
+Multi-state GTFS-RT support (VIC/NSW/QLD live data, SA/WA/TAS/NT/ACT timetable fallback). Core journey orchestration with coordinate-based stop detection across all Australian capital cities, runtime line verification, real-time multi-modal planning, Melbourne Metro Tunnel compliance, a 5-minute route-selection lock for journey-shape stability inside a refresh window, plural-route preferences (the engine considers the configured list of acceptable routes and alighting stops, not a single hardcoded route), GTFS-derived boarding station reconciliation between walk and transit legs, and a catchable-cascade pipeline that filters per-leg next-departures by physical reachability rather than wall-clock proximity.
 
 | | |
 |---|---|
@@ -152,14 +156,16 @@ INPUT:  Home: Richmond, Work: 80 Collins St, Target: 9:00am, Current: 8:22am
         Cafe: 3 min walk, avg 6 min wait
 
 OUTPUT: LEAVE IN 6 MIN | ARRIVE 8:58am | 36 MIN TOTAL
-        Leg 1: Walk to Cornerstone Cafe (3 min)
-        Leg 2: Coffee stop (6 min) -- LEAVE 8:31am
-        Leg 3: Walk to Swan St / Church St (2 min)
-        Leg 4: Tram 70 to Flinders St -- DEPART 8:36am (next: 4, 12 min)
-        Leg 5: Train to Flagstaff -- DEPART 8:41am (next: 5, 17 min)
-        Leg 6: Walk to Office (5 min)
+        Leg 1: Walk to Cornerstone Cafe (Dep 8:25am → Arr 8:28am)
+        Leg 2: Coffee stop (Dep 8:28am → Arr 8:34am)
+        Leg 3: Walk to Swan St / Church St (Dep 8:34am → Arr 8:36am)
+        Leg 4: Tram 70 to Flinders St (Dep 8:36am → Arr 8:48am, next: 4, 12 min)
+        Leg 5: Train to Flagstaff (Dep 8:50am → Arr 8:54am, next: 5, 17 min)
+        Leg 6: Walk to Office (Dep 8:54am → Arr 8:58am)
 
 DISPLAY: [C] GET COFFEE | LEAVE IN 6 MIN | ARRIVE 8:58am
+         Each leg card shows clock-time stamps; status bar shows the
+         relative countdown for glanceability.
 ```
 
 ---
@@ -552,11 +558,12 @@ The TRMNL Display (OG) is the primary supported device and provides the best exp
 
 | Metric | Value |
 |:-------|:------|
-| Source Files | 460 |
+| Source Files | 460+ |
 | Lines of Code | 472,000+ |
 | Intelligence Engines | 5 |
-| Development Rules Sections | 24 |
+| Development Rules Sections | 32 |
 | Automated Compliance Checks | 360+ |
+| Pre-deploy Test Suites | 55 |
 | Australian Coverage | VIC (Live GTFS-RT) | National (Static Timetable Fallback) |
 
 <br>
@@ -660,9 +667,9 @@ See [LEGAL.md](LEGAL.md) for complete trade mark and intellectual property detai
 </p>
 
 <p align="center">
-  <strong>Commute Compute&#8482; System v5.11.0</strong><br>
+  <strong>Commute Compute&#8482; System v</strong><br>
   V16.0 Turnkey Multi-State<br>
-  CommuteCompute&#8482; Engine v4.2 | CCDash&#8482; Renderer v3.3 | CC LiveDash&#8482; v3.1 | Admin Panel v6.1 | CCFirm&#8482; v8.1.0<br>
+  CommuteCompute&#8482; Engine v | CCDash&#8482; Renderer v | CC LiveDash&#8482; v3.1 | Admin Panel v6.1 | CCFirm&#8482; v8.1.0<br>
   <br>
   Copyright (c) 2026 Angus Bergman. All rights reserved.<br>
   <em>Built in Melbourne, Australia.</em>

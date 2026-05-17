@@ -41,6 +41,22 @@ export const COFFEE_DURATION_MINUTES = 5;
 export const WALKING_SPEED_M_PER_MIN = 80;
 
 /**
+ * v5.16.1 CC-FIX-13Pd-1: walk-only journey ceiling. When the haversine
+ * distance from home to work is below this threshold the system emits
+ * a one-leg `walk-only` route as a discoverable alternative (or sole)
+ * option. Above the ceiling, no walk-only template applies and the
+ * journey falls through to the transit templates as before.
+ *
+ * 1.2 km is the Victorian DoT pedestrian-walkability default for a
+ * "comfortable everyday commute" — roughly 15 minutes at 80 m/min. Set
+ * here as a mode characteristic, not a route- or place-literal; per-
+ * user override path is via `locations.home.walkOnlyThresholdKm` (see
+ * computeDynamicRoutes below). Matches the value also surfaced under
+ * `scripts/cc-constants.json::walkOnlyThresholdKm` for the audit.
+ */
+export const WALK_ONLY_THRESHOLD_KM = 1.2;
+
+/**
  * Per-mode average operating speeds (km/h) used ONLY when GTFS static
  * timing is unavailable for the specific route/stop pair. These are
  * Victorian PTV service-standard averages for metropolitan operation.
@@ -217,6 +233,32 @@ export const ROUTE_TEMPLATE_SHAPES = Object.freeze([
       { kind: 'bus', from: 'busStop', to: 'workArea' },
       { kind: 'walk', from: 'workArea', to: 'work' }
     ]
+  },
+  {
+    // v5.16.1 CC-FIX-13Pd-1: walk-only journey for sub-threshold
+    // same-area commutes. Exercises the renderer's 1-leg path and
+    // closes the gap where users within walking distance of work
+    // got zero discoverable routes (every other template requires
+    // a transit anchor that doesn't exist on a walk-only journey).
+    //
+    // The `homeToWorkWithinWalkThreshold` token is set in
+    // templateContext below by computing the haversine distance
+    // from home to work and comparing against
+    // WALK_ONLY_THRESHOLD_KM (with per-user override). When the
+    // home/work coords are missing OR the distance exceeds the
+    // threshold, the token is false and this template is silently
+    // skipped — exactly like the other templates' availability
+    // gates.
+    //
+    // No transit anchor is required; this is the only template
+    // whose `requires` set contains no transit prerequisites.
+    id: 'walk-only',
+    name: 'Walk Only',
+    type: 'direct',
+    requires: ['homeToWorkWithinWalkThreshold'],
+    legSequence: [
+      { kind: 'walk', from: 'home', to: 'work' }
+    ]
   }
 ]);
 
@@ -318,13 +360,39 @@ export function computeDynamicRoutes({
   const nearestBusStop = homeStops?.bus?.name || null;
   const workStation = workStops?.train?.name || null;
 
+  // v5.16.1 CC-FIX-13Pd-1: walk-only journey gate. Compute the
+  // haversine distance from home to work and compare against the
+  // per-user override (locations.home.walkOnlyThresholdKm) or the
+  // module default (WALK_ONLY_THRESHOLD_KM = 1.2 km). When home or
+  // work coordinates are missing the gate is false (the user has
+  // no addressable walk-only route). The gate is exposed through
+  // templateContext as `homeToWorkWithinWalkThreshold` so the
+  // walk-only template's `requires` set picks it up symmetrically
+  // to every other template's availability gate.
+  const _homeLat = locations?.home?.lat;
+  const _homeLon = locations?.home?.lon;
+  const _workLat = locations?.work?.lat;
+  const _workLon = locations?.work?.lon;
+  const _walkThresholdKm = Number.isFinite(locations?.home?.walkOnlyThresholdKm)
+    ? locations.home.walkOnlyThresholdKm
+    : WALK_ONLY_THRESHOLD_KM;
+  let homeToWorkWithinWalkThreshold = false;
+  if (Number.isFinite(_homeLat) && Number.isFinite(_homeLon)
+      && Number.isFinite(_workLat) && Number.isFinite(_workLon)) {
+    const _metres = haversine(_homeLat, _homeLon, _workLat, _workLon);
+    if (Number.isFinite(_metres) && _metres > 0) {
+      homeToWorkWithinWalkThreshold = (_metres / 1000) <= _walkThresholdKm;
+    }
+  }
+
   const templateContext = {
     includeCoffee: !!(includeCoffee && cafeCoords),
     nearestTramStop,
     nearestTrainStation,
     nearestBusStop,
     workStation,
-    busRouteNumber
+    busRouteNumber,
+    homeToWorkWithinWalkThreshold
   };
 
   const routes = [];
@@ -455,6 +523,10 @@ function describeRoute(shape, ctx, tramRouteNumber) {
       return `Walk → Tram${tramRouteNumber ? ' ' + tramRouteNumber : ''} (${nearestTramStop} → area) → Walk`;
     case 'bus-direct':
       return `Walk → Bus (home → area) → Walk`;
+    case 'walk-only':
+      // v5.16.1 CC-FIX-13Pd-1: walk-only journey description has no
+      // transit anchors so it's just the single-leg walk.
+      return 'Walk (home → work)';
     default:
       return shape.name;
   }

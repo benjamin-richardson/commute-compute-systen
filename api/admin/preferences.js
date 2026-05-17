@@ -7,7 +7,7 @@
  * Dual-licensed under AGPL-3.0 and commercial terms — see LICENSE
  */
 
-import { getPreferences, setPreferences, getUserState, setUserState, getTransitApiKey, getGoogleApiKey, setStationOverrides, setPreferredTramRoute, setPreferredTramStop, setPreferredTrainLine, setPreferredTrainStation } from '../../src/data/kv-preferences.js';
+import { getPreferences, setPreferences, getUserState, setUserState, getTransitApiKey, getGoogleApiKey, setStationOverrides, setPreferredTramRoute, setPreferredTramStop, setPreferredTrainLine, setPreferredTrainStation, bumpPrefsEpoch, getPreferredRouteIds } from '../../src/data/kv-preferences.js';
 import { requireAuth, setAdminCorsHeaders } from '../../src/utils/auth-middleware.js';
 import crypto from 'node:crypto';
 
@@ -160,12 +160,25 @@ export default async function handler(req, res) {
     }
 
     // Load from KV storage - check API keys (stored separately from preferences)
-    const [kvPrefs, state, transitKey, googleKey] = await Promise.all([
+    // v5.16.0 CC-FIX-13L: also load the four (direction × modeClass) plural-pref
+    // slots so the admin inline-edit panel can render and edit them in place.
+    // Slot shape: { ids: string[], stopIds: string[], updatedAtMs, contextMismatch }
+    // (the canonical accessor return shape — surfaced here verbatim).
+    const [kvPrefs, state, transitKey, googleKey,
+      amTram, amTrain, pmTram, pmTrain] = await Promise.all([
       getPreferences(),
       getUserState(),
       getTransitApiKey(),
-      getGoogleApiKey()
+      getGoogleApiKey(),
+      getPreferredRouteIds({ direction: 'home-to-work', modeClass: 'tram' }),
+      getPreferredRouteIds({ direction: 'home-to-work', modeClass: 'train' }),
+      getPreferredRouteIds({ direction: 'work-to-home', modeClass: 'tram' }),
+      getPreferredRouteIds({ direction: 'work-to-home', modeClass: 'train' })
     ]);
+    const pluralPrefsByDirection = {
+      'home-to-work': { tram: amTram, train: amTrain },
+      'work-to-home': { tram: pmTram, train: pmTrain }
+    };
     
     // System is configured if transit API key exists in KV
     const isConfigured = !!transitKey;
@@ -195,6 +208,9 @@ export default async function handler(req, res) {
           // GTFS stop IDs for live departure data (Section 23.1.1)
           trainStopId: kvPrefs?.trainStopId || null,
           tramStopId: kvPrefs?.tramStopId || null,
+          // v5.16.0 CC-FIX-13L: four (direction × modeClass) plural-pref slots
+          // surfaced for the admin inline-edit panel.
+          pluralPrefsByDirection,
           _configured: true
         },
         source: 'kv'
@@ -220,6 +236,9 @@ export default async function handler(req, res) {
         // GTFS stop IDs for live departure data (Section 23.1.1)
         trainStopId: null,
         tramStopId: null,
+        // v5.16.0 CC-FIX-13L: four (direction × modeClass) plural-pref slots —
+        // emitted on every GET response (uniform shape) even for unconfigured.
+        pluralPrefsByDirection,
         _configured: false
       },
       source: 'default',
@@ -321,6 +340,14 @@ async function handlePost(req, res) {
     }
 
     await setPreferences(updated);
+
+    // v5.14.0 (AY): bump the preferences epoch so the warm commute handler
+    // rebuilds its journey engine on the next /api/commutecompute request.
+    // Progressive per-field saves (walk pace, coffee toggle, arrival time,
+    // cafe address) did not previously invalidate the module-level
+    // singleton engine — this call closes that gap. See DEVELOPMENT-RULES
+    // §28.7 and §28.8 for the invariant.
+    try { await bumpPrefsEpoch(); } catch (_e) { /* non-fatal */ }
 
     // v5.8.2 (C4-clear) + v5.9.0 (T6): Clear stale station overrides and stability
     // locks when Home or Work changes. Overrides and locks are keyed by leg index

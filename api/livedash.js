@@ -187,16 +187,52 @@ export default async function handler(req, res) {
       return res.send(html);
     }
     
-    // PNG format (default)
+    // v5.17.53 N4 — PNG path proxies to /api/commutecompute?format=png to
+    // achieve renderer parity with the unified ccdash-renderer pipeline.
+    // RC: v5.17.52 EXTENDED 30-min verify surfaced /api/livedash is a separate
+    // unfixed renderer (9022-byte PNG) missing all v5.17.21-52 fixes — Kindle
+    // device users see "transit → City" generic instead of "Frankston Line →
+    // Flinders Street", no alt-transit ALTERNATIVES band, no I3 LAST DEPARTED,
+    // no status badges, no cafe widget, no sleep widget. The /api/screen
+    // endpoint (used by TRMNL devices) routes through commutecompute and
+    // produces a 17062-byte PNG with all v5.17.21-52 fixes. N4 proxies
+    // livedash through the same path so Kindle devices get parity instantly.
+    // Device-specific scaling (Kindle aspect ratios) deferred to v5.17.54 if
+    // users report layout issues; for now the proxy delivers correct content.
+    if (format === 'png') {
+      try {
+        // Construct base URL from request — works in Vercel (req.headers.host)
+        // and local dev (defaults to localhost). The internal call returns
+        // the same renderer the admin DDP uses with all paramount fixes.
+        const _n4Proto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0];
+        const _n4Host = (req.headers.host || '').toString();
+        if (!_n4Host) throw new Error('N4 proxy: missing host header');
+        const _n4Url = `${_n4Proto}://${_n4Host}/api/commutecompute?format=png`;
+        const _n4Resp = await fetch(_n4Url, { headers: { 'X-Internal-Proxy': 'livedash-v5.17.53-N4' } });
+        if (_n4Resp.ok) {
+          const _n4Buf = Buffer.from(await _n4Resp.arrayBuffer());
+          res.setHeader('Content-Type', 'image/png');
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          res.setHeader('X-Device', device);
+          res.setHeader('X-Renderer-Source', 'livedash-proxy-v5.17.53-N4');
+          return res.send(_n4Buf);
+        }
+        // Fallback to legacy livedash render if proxy fails (defense-in-depth)
+      } catch (_n4Err) {
+        // Fall through to legacy render
+      }
+    }
+
+    // Legacy PNG fallback path (preserved for safety; only fires if N4 proxy errors)
     const pngBuffer = await dash.render({
       forceRefresh: refresh === 'true'
     });
-    
+
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.setHeader('X-Device', device);
     res.setHeader('X-Dimensions', `${DEVICE_CONFIGS[device].width}x${DEVICE_CONFIGS[device].height}`);
-    
+
     return res.send(pngBuffer);
     
   } catch (error) {
@@ -536,7 +572,7 @@ function generateHtmlPreview(device, config) {
         <div class="footer-legal">
             © 2025-2026 <a href="https://gitlab.com/angusbergman" target="_blank" rel="noopener">Angus Bergman</a> •
             <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener">AGPL-3.0</a> •
-            Commute Compute&#8482; System v5.0.0
+            Commute Compute&#8482; System v
         </div>
     </footer>
     

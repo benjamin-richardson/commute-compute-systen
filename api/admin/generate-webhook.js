@@ -7,7 +7,7 @@
  * Dual-licensed under AGPL-3.0 and commercial terms — see LICENSE
  */
 
-import { setPreferences, setTransitApiKey, setUserState } from '../../src/data/kv-preferences.js';
+import { setPreferences, setTransitApiKey, setUserState, bumpPrefsEpoch } from '../../src/data/kv-preferences.js';
 import { requireAuth, isFirstTimeSetup, setAdminCorsHeaders } from '../../src/utils/auth-middleware.js';
 
 export default async function handler(req, res) {
@@ -66,6 +66,10 @@ export default async function handler(req, res) {
     if (config.state) {
       await setUserState(config.state);
     }
+
+    // v5.14.0 (AY): webhook generation saves a full preferences payload —
+    // bump the epoch so the warm commute handler rebuilds on next request.
+    try { await bumpPrefsEpoch(); } catch (_e) { /* non-fatal */ }
 
 
     // Webhook URL points to /api/screen which reads from KV

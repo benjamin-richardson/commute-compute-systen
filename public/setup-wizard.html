@@ -881,12 +881,84 @@
                     </div>
                 </div>
 
-                <!-- Preferred Tram Route -->
+                <!-- Preferred Tram Route(s) -->
+                <!-- v5.15.0 (J2): this input now accepts a comma-separated list so a
+                     user whose stop serves multiple acceptable routes sees the
+                     closer catchable departure of any of those routes rather
+                     than the next departure of a single forced-match route.
+                     A single-value input (e.g. "58") remains supported and
+                     behaves identically to v5.14.x. -->
                 <div class="form-group" id="cc-tram-route-group">
-                    <label for="cc-preferred-tram-route" class="form-label">Preferred Tram Route (Optional)</label>
-                    <input type="text" id="cc-preferred-tram-route" class="form-input" placeholder="e.g. 58 (leave blank for any route)" autocomplete="off" inputmode="numeric" maxlength="4">
+                    <label for="cc-preferred-tram-route" class="form-label">Preferred Tram Route(s) (Optional)</label>
+                    <input type="text" id="cc-preferred-tram-route" class="form-input" placeholder="e.g. 58 or 58, 72 (leave blank for any route)" autocomplete="off" inputmode="text" maxlength="32">
                     <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
-                        If your tram stop serves multiple routes, specify which route you catch. Leave blank to show the next departing tram regardless of route.
+                        If your tram stop serves multiple routes, list every route you accept as a comma-separated list (e.g. <code>58, 72</code>) and the engine will surface the closer catchable departure across them. A single number works as before. Leave blank to show the next departing tram regardless of route.
+                    </p>
+                </div>
+
+                <!-- Acceptable Alighting Stops -->
+                <!-- v5.15.0 (J2): plural alighting-stop capture. A user who
+                     can alight at any of several stops near their work
+                     (e.g. two adjacent platforms or sides of the same
+                     intersection) sees the closer catchable departure
+                     that stops at any of those alighting stops. Leave
+                     blank to use the Journey-Planner-derived default. -->
+                <div class="form-group" id="cc-alighting-stops-group">
+                    <label for="cc-preferred-alighting-stops" class="form-label">Acceptable Alighting Stops (Optional)</label>
+                    <input type="text" id="cc-preferred-alighting-stops" class="form-input" placeholder="e.g. 19338 or 19338, 19339 (leave blank to let the engine choose)" autocomplete="off" inputmode="text" maxlength="128">
+                    <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
+                        If more than one stop is walkable from your destination, list every acceptable alighting stop id. The engine then filters candidate departures to those whose trips reach any stop on this list. A single id works as before. Leave blank for the Journey Planner default.
+                    </p>
+                </div>
+
+                <!-- Preferred Train Line(s) -->
+                <!-- v5.15.12 CC-FIX-12F: this input is the train-side mirror of
+                     the tram-route input above. A user whose boarding station
+                     serves multiple acceptable lines (e.g. Sandringham AND
+                     Frankston off the same platform group) lists every line
+                     they accept and the engine restricts the dominant-line
+                     picker to that set. Falls through to the unfiltered
+                     dominant when every preferred line has zero live data.
+                     Leave blank to let the engine pick the dominant live
+                     line at the station. -->
+                <div class="form-group" id="cc-train-line-group">
+                    <label for="cc-preferred-train-line" class="form-label">Preferred Train Line(s) (Optional)</label>
+                    <input type="text" id="cc-preferred-train-line" class="form-input" placeholder="e.g. Sandringham or Sandringham, Frankston (leave blank for dominant line)" autocomplete="off" inputmode="text" maxlength="128">
+                    <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
+                        If your boarding station serves multiple lines you accept, list every line as a comma-separated list (e.g. <code>Sandringham, Frankston</code>) and the engine will pick the closer catchable departure across them. A single line works as before. Leave blank to let the engine pick the dominant live line at the station.
+                    </p>
+                </div>
+
+                <!-- PM-direction (work-to-home) plural-pref inputs -->
+                <!-- v5.16.0 CC-FIX-13E: PM-direction symmetry. The fields below
+                     mirror the AM (home-to-work) inputs above but persist under
+                     the `work-to-home` direction segment of the plural-pref KV
+                     key. Leaving every PM input blank inherits the AM legacy
+                     route via the headless seeder so PM behaviour stays sane
+                     for users who have not differentiated their commute. The
+                     PM/AM boundary is inferred from the request-time clock —
+                     no extra time-of-day input is required from the user. -->
+                <div class="form-group" id="cc-tram-route-pm-group">
+                    <label for="cc-preferred-tram-route-pm" class="form-label">Preferred Tram Route(s) — PM (Optional)</label>
+                    <input type="text" id="cc-preferred-tram-route-pm" class="form-input" placeholder="leave blank to inherit your AM tram preference" autocomplete="off" inputmode="text" maxlength="32">
+                    <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
+                        Plural-pref tram routes for the work-to-home commute. Same comma-separated format as the AM input. Leave blank to reuse your AM preference for the PM run.
+                    </p>
+                </div>
+
+                <div class="form-group" id="cc-alighting-stops-pm-group">
+                    <label for="cc-preferred-alighting-stops-pm" class="form-label">Acceptable Alighting Stops — PM (Optional)</label>
+                    <input type="text" id="cc-preferred-alighting-stops-pm" class="form-input" placeholder="leave blank to inherit your AM alighting preference" autocomplete="off" inputmode="text" maxlength="128">
+                    <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
+                        Plural-pref alighting stops for the work-to-home run (e.g. stops walkable from home). Comma-separated stop ids. Leave blank to reuse the AM alighting preference.
+                    </p>
+                </div>
+
+                <div class="form-group" id="cc-train-line-pm-group">
+                    <label for="cc-preferred-train-line-pm" class="form-label">Preferred Train Line(s) — PM (Optional)</label>
+                    <input type="text" id="cc-preferred-train-line-pm" class="form-input" placeholder="leave blank to inherit your AM train preference" autocomplete="off" inputmode="text" maxlength="128">
+                    <p style="color: #94a3b8; font-size: 12px; margin-top: 4px;">
+                        Plural-pref train lines for the work-to-home commute. Comma-separated. Leave blank to reuse the AM line preference for the PM run.
                     </p>
                 </div>
 
@@ -1014,10 +1086,10 @@
 
     function loadFooterVersions() {
         fetch('/api/version').then(function(r){return r.json();}).then(function(v) {
-            document.getElementById('cc-footer-commutecompute-version').textContent = v.components?.commutecompute?.version || 'v4.2';
-            document.getElementById('cc-footer-renderer-version').textContent = v.components?.renderer?.version || 'v3.3';
+            document.getElementById('cc-footer-commutecompute-version').textContent = v.components?.commutecompute?.version || 'v4.3';
+            document.getElementById('cc-footer-renderer-version').textContent = v.components?.renderer?.version || 'v3.4';
             document.getElementById('cc-footer-build-date').textContent = v.date || new Date().toISOString().split('T')[0];
-            document.getElementById('cc-footer-system-version').textContent = 'v' + (v.system?.version || '5.11.0');
+            document.getElementById('cc-footer-system-version').textContent = 'v' + (v.system?.version || '5.17.57');
             if (v.repoUrls) checkForUpstreamUpdates(v.system?.version, v.repoUrls);
         }).catch(function(){});
     }
@@ -1826,7 +1898,54 @@
                 trainStopId: document.getElementById('train-stop-id')?.value?.trim() || result.detectedStops?.trainStopId || null,
                 tramStopId: document.getElementById('tram-stop-id')?.value?.trim() || result.detectedStops?.tramStopId || null,
                 busStopId: document.getElementById('bus-stop-id')?.value?.trim() || result.detectedStops?.busStopId || null,
-                preferredTramRoute: document.getElementById('cc-preferred-tram-route')?.value?.trim() || null
+                preferredTramRoute: document.getElementById('cc-preferred-tram-route')?.value?.trim() || null,
+                // v5.15.0 (J2): plural route + alighting captures. A comma-separated
+                // input value becomes an array; a single value becomes a
+                // 1-element array (so the pref shape is uniformly plural);
+                // empty stays empty. Strings are trimmed; empty strings are
+                // dropped so a trailing comma does not produce a blank id.
+                preferredRouteIds: (function () {
+                    var raw = document.getElementById('cc-preferred-tram-route')?.value?.trim() || '';
+                    if (!raw) return [];
+                    return raw.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+                })(),
+                preferredAlightingStopIds: (function () {
+                    var raw = document.getElementById('cc-preferred-alighting-stops')?.value?.trim() || '';
+                    if (!raw) return [];
+                    return raw.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+                })(),
+                // v5.15.12 CC-FIX-12F: plural train-line capture, mirror of
+                // preferredRouteIds for the tram side. Comma-separated input
+                // becomes an array; single value becomes 1-element array;
+                // empty stays empty. Persisted under the home-to-work:train
+                // commute context via the parallel POST below.
+                preferredTrainLineIds: (function () {
+                    var raw = document.getElementById('cc-preferred-train-line')?.value?.trim() || '';
+                    if (!raw) return [];
+                    return raw.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+                })(),
+                // v5.16.0 CC-FIX-13E: PM-direction (work-to-home) plural prefs.
+                // Same parser as the AM fields above, persisted under
+                // `work-to-home:<mode>` rather than `home-to-work:<mode>` so
+                // the AM and PM payloads sit beside each other in KV without
+                // collision. Empty array → no PM-specific override → engine
+                // falls through to the headless seeder which copies the
+                // legacy scalar (a stable AM-derived default).
+                pmPreferredRouteIds: (function () {
+                    var raw = document.getElementById('cc-preferred-tram-route-pm')?.value?.trim() || '';
+                    if (!raw) return [];
+                    return raw.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+                })(),
+                pmPreferredAlightingStopIds: (function () {
+                    var raw = document.getElementById('cc-preferred-alighting-stops-pm')?.value?.trim() || '';
+                    if (!raw) return [];
+                    return raw.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+                })(),
+                pmPreferredTrainLineIds: (function () {
+                    var raw = document.getElementById('cc-preferred-train-line-pm')?.value?.trim() || '';
+                    if (!raw) return [];
+                    return raw.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+                })()
             };
 
             localStorage.setItem('cc-config', JSON.stringify(fullConfig));
@@ -1855,6 +1974,74 @@
                             method: 'POST', headers: getAuthHeaders(),
                             body: JSON.stringify({ preferredTramRoute: tramRouteVal || null })
                         }).catch(function() {});
+                    }
+                    // v5.15.0 (J2): also persist the plural route-ids + alighting-
+                    // stop-ids payload (non-blocking). Scalar + plural co-exist
+                    // for one MINOR cycle; the scalar is removed in v5.16.0.
+                    // The server-side /api/routes handler is expected to accept
+                    // the plural fields and call
+                    // setPreferredRouteIds(context, ids, stopIds) under the
+                    // default `home-to-work:tram` context.
+                    var pluralIds = Array.isArray(fullConfig.preferredRouteIds) ? fullConfig.preferredRouteIds : [];
+                    var pluralStops = Array.isArray(fullConfig.preferredAlightingStopIds) ? fullConfig.preferredAlightingStopIds : [];
+                    if (pluralIds.length > 0 || pluralStops.length > 0) {
+                        fetch(baseUrl + '/api/routes', {
+                            method: 'POST', headers: getAuthHeaders(),
+                            body: JSON.stringify({
+                                preferredRouteIds: pluralIds,
+                                preferredAlightingStopIds: pluralStops,
+                                commuteContext: { direction: 'home-to-work', modeClass: 'tram' }
+                            })
+                        }).catch(function () {});
+                    }
+                    // v5.15.12 CC-FIX-12F: parallel POST for the train-side
+                    // plural prefs. Symmetric with the tram block above.
+                    // Server-side /api/routes handler accepts the same shape
+                    // and dispatches on `commuteContext.modeClass` so the
+                    // payload lands at home-to-work:train instead of
+                    // home-to-work:tram. Stop-ids are blank for now —
+                    // train alighting-stop multi-pref is deferred to
+                    // v5.16.0 alongside the engine-stamp work.
+                    var pluralTrainIds = Array.isArray(fullConfig.preferredTrainLineIds) ? fullConfig.preferredTrainLineIds : [];
+                    if (pluralTrainIds.length > 0) {
+                        fetch(baseUrl + '/api/routes', {
+                            method: 'POST', headers: getAuthHeaders(),
+                            body: JSON.stringify({
+                                preferredRouteIds: pluralTrainIds,
+                                preferredAlightingStopIds: [],
+                                commuteContext: { direction: 'home-to-work', modeClass: 'train' }
+                            })
+                        }).catch(function () {});
+                    }
+                    // v5.16.0 CC-FIX-13E: PM-direction parallel POSTs. The
+                    // wizard captures PM (work-to-home) plural prefs as
+                    // sibling inputs to the AM fields above; here they
+                    // persist under the `work-to-home:<mode>` direction
+                    // segment of the plural-pref KV key. Empty arrays skip
+                    // the POST entirely so the engine inherits the AM
+                    // legacy seed via the headless seeder.
+                    var pmPluralTramIds = Array.isArray(fullConfig.pmPreferredRouteIds) ? fullConfig.pmPreferredRouteIds : [];
+                    var pmPluralTramStops = Array.isArray(fullConfig.pmPreferredAlightingStopIds) ? fullConfig.pmPreferredAlightingStopIds : [];
+                    if (pmPluralTramIds.length > 0 || pmPluralTramStops.length > 0) {
+                        fetch(baseUrl + '/api/routes', {
+                            method: 'POST', headers: getAuthHeaders(),
+                            body: JSON.stringify({
+                                preferredRouteIds: pmPluralTramIds,
+                                preferredAlightingStopIds: pmPluralTramStops,
+                                commuteContext: { direction: 'work-to-home', modeClass: 'tram' }
+                            })
+                        }).catch(function () {});
+                    }
+                    var pmPluralTrainIds = Array.isArray(fullConfig.pmPreferredTrainLineIds) ? fullConfig.pmPreferredTrainLineIds : [];
+                    if (pmPluralTrainIds.length > 0) {
+                        fetch(baseUrl + '/api/routes', {
+                            method: 'POST', headers: getAuthHeaders(),
+                            body: JSON.stringify({
+                                preferredRouteIds: pmPluralTrainIds,
+                                preferredAlightingStopIds: [],
+                                commuteContext: { direction: 'work-to-home', modeClass: 'train' }
+                            })
+                        }).catch(function () {});
                     }
                 } else {
                     syncError = syncResult.error || 'Server returned failure';

@@ -13,8 +13,18 @@
  */
 
 import { CommuteCompute } from '../src/engines/commute-compute.js';
-import { getTransitApiKey, getPreferences, setPreferences, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute } from '../src/data/kv-preferences.js';
+import { getTransitApiKey, getPreferences, setPreferences, getStationOverrides, setStationOverrides, getPreferredTramRoute, setPreferredTramRoute, bumpPrefsEpoch, setPreferredRouteIds, setPreferredAlightingStopIds, getPreferredRouteIds } from '../src/data/kv-preferences.js';
 import { findNearestStops, findNearestStopsMultiple, getStopNameById } from '../src/data/gtfs-stop-names.js';
+
+// v5.17.29 W6 (P0 APEX) — mirror of api/commutecompute.js fallback
+// timetables global setter. /api/routes also calls
+// `engine.discoverRoutes()` (lines 80, 173) and depends on the same
+// fallbackTimetables global for the engine's main cascade. See
+// DEVELOPMENT-RULES s32.18-supersede7.
+import fallbackTimetables from '../src/data/fallback-timetables.js';
+if (typeof global !== 'undefined' && !global.fallbackTimetables) {
+  global.fallbackTimetables = fallbackTimetables;
+}
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -88,6 +98,9 @@ export default async function handler(req, res) {
         currentPrefs.selectedRouteId = selectedRoute?.id || routeId;
         currentPrefs.selectedRouteIndex = engine.selectedRouteIndex;
         await setPreferences(currentPrefs);
+        // v5.14.0 (AY): route selection is an input that feeds prefsHash
+        // directly — bump the epoch so warm engines rebuild on next request.
+        try { await bumpPrefsEpoch(); } catch (_e) { /* non-fatal */ }
       } catch (e) {
       }
       
@@ -119,6 +132,42 @@ export default async function handler(req, res) {
         message: route ? `Tram route ${route} pinned` : 'Tram route preference cleared',
         preferredTramRoute: route
       });
+    }
+
+    // v5.15.0 (J2): POST — save plural route ids + alighting stop ids
+    // against a commute context (direction + modeClass). Default context
+    // is `home-to-work:tram` when not supplied. Payload shape:
+    //   { preferredRouteIds: string[], preferredAlightingStopIds: string[],
+    //     commuteContext: { direction, modeClass } }
+    if (req.method === 'POST'
+        && (Array.isArray(params.preferredRouteIds) || Array.isArray(params.preferredAlightingStopIds))) {
+      const ctx = params.commuteContext && typeof params.commuteContext === 'object'
+        ? { direction: params.commuteContext.direction, modeClass: params.commuteContext.modeClass }
+        : { direction: 'home-to-work', modeClass: 'tram' };
+      const routeIds = Array.isArray(params.preferredRouteIds)
+        ? params.preferredRouteIds.map((s) => String(s).trim()).filter((s) => s.length > 0)
+        : [];
+      const stopIds = Array.isArray(params.preferredAlightingStopIds)
+        ? params.preferredAlightingStopIds.map((s) => String(s).trim()).filter((s) => s.length > 0)
+        : [];
+      try {
+        await setPreferredRouteIds(ctx, routeIds, stopIds);
+        // Epoch bump so warm engines pick the new prefs on next request.
+        try { await bumpPrefsEpoch(); } catch (_e) { /* non-fatal */ }
+        return res.status(200).json({
+          success: true,
+          message: 'Plural route preferences saved',
+          commuteContext: ctx,
+          preferredRouteIds: routeIds,
+          preferredAlightingStopIds: stopIds
+        });
+      } catch (err) {
+        return res.status(200).json({
+          success: false,
+          error: err?.message || String(err),
+          commuteContext: ctx
+        });
+      }
     }
 
     // GET — return station overrides if requested.

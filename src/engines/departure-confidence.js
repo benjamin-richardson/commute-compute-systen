@@ -113,7 +113,16 @@ class DepartureConfidence {
 
     const label = this._getLabel(score);
     const resilience = this._calcResilience(legs);
-    const context = this._generateContext({ legs, weather, disruptionImpact, weatherImpact, timeBuffer, bufferMins, hasLiveData, isTomorrowCommute, currentMins });
+    // v5.15.10 CC-FIX-10E-2 — `_generateContext` now returns
+    // `{ text, reasons }`. Expose the string on `context` (back-compat
+    // with every downstream consumer) AND the structured reason set
+    // on `_contextReasons` so the reconciliation gate can skip the
+    // regex fallback.
+    const contextResult = this._generateContext({ legs, weather, disruptionImpact, weatherImpact, timeBuffer, bufferMins, hasLiveData, isTomorrowCommute, currentMins });
+    const context = contextResult && typeof contextResult === 'object' ? contextResult.text : contextResult;
+    const _contextReasons = contextResult && typeof contextResult === 'object' && Array.isArray(contextResult.reasons)
+      ? contextResult.reasons
+      : [];
     const resilienceDetail = this._generateResilienceDetail(legs);
 
     return {
@@ -122,6 +131,7 @@ class DepartureConfidence {
       statusText: `${score}%`,
       resilience,
       context,
+      _contextReasons,
       resilienceDetail,
       factors: {
         timeBuffer,
@@ -331,22 +341,30 @@ class DepartureConfidence {
   _generateContext({ legs, weather, disruptionImpact, weatherImpact, timeBuffer, bufferMins, hasLiveData, isTomorrowCommute, currentMins }) {
     // Context always reflects the CURRENT time of day — not gated by commute window.
     // Only CoffeeDecision is affected by the commute window.
+    //
+    // v5.15.10 CC-FIX-10E-2 — the function now returns both the human
+    // string (back-compat) and a structured `_contextReasons` array so
+    // the status-surface reconciliation gate at api/commutecompute.js
+    // can reason about the provenance of each context without string-
+    // matching. Callers that only need the string should destructure
+    // `.text`; the top-level caller in this file wraps the return to
+    // expose both shapes on the engine result.
 
     // Priority 1: Disruption (always shown regardless of time)
-    if (disruptionImpact <= -40) return 'Service suspended';
-    if (disruptionImpact <= -15) return 'Service delayed';
-    if (disruptionImpact < 0) return 'Active service alert';
+    if (disruptionImpact <= -40) return { text: 'Service suspended', reasons: ['disruption'] };
+    if (disruptionImpact <= -15) return { text: 'Service delayed', reasons: ['delay'] };
+    if (disruptionImpact < 0) return { text: 'Active service alert', reasons: ['disruption'] };
 
     // Priority 2: No live data
-    if (!hasLiveData) return 'No live data — timetable only';
+    if (!hasLiveData) return { text: 'No live data — timetable only', reasons: [] };
 
     // Priority 3: Weather (always shown regardless of time)
     const condition = (weather?.condition || '').toLowerCase();
     if (condition.includes('storm') || condition.includes('thunder')) {
-      return 'Storm forecast';
+      return { text: 'Storm forecast', reasons: ['weather'] };
     }
     if (weatherImpact < 0 && condition.includes('rain')) {
-      return 'Rain forecast';
+      return { text: 'Rain forecast', reasons: ['weather'] };
     }
 
     // Priority 4: Time-of-day aware service context
@@ -355,23 +373,35 @@ class DepartureConfidence {
     const allFrequent = transitLegs.every(l => (l.nextDepartures || []).length >= 3);
 
     if (hour >= 22 || hour < 5) {
-      return transitLegs.length > 0 ? 'Late night services' : 'Limited services';
+      return {
+        text: transitLegs.length > 0 ? 'Late night services' : 'Limited services',
+        reasons: []
+      };
     }
     if (hour >= 19) {
-      return allFrequent ? 'Evening services running' : 'Evening — reduced frequency';
+      return {
+        text: allFrequent ? 'Evening services running' : 'Evening — reduced frequency',
+        reasons: []
+      };
     }
     if (hour >= 10 && hour < 16) {
-      return allFrequent ? 'Off-peak services running' : 'Off-peak — reduced frequency';
+      return {
+        text: allFrequent ? 'Off-peak services running' : 'Off-peak — reduced frequency',
+        reasons: []
+      };
     }
     if (hour >= 16 && hour < 19) {
-      return allFrequent ? 'Peak services running' : 'Afternoon peak';
+      return {
+        text: allFrequent ? 'Peak services running' : 'Afternoon peak',
+        reasons: []
+      };
     }
 
     // Morning commute hours (5am-10am): show buffer-based context
-    if (bufferMins < 0) return 'Running late — no buffer';
-    if (bufferMins < 5) return 'Tight schedule';
-    if (timeBuffer >= 25) return 'Comfortable buffer, frequent services';
-    return 'On schedule';
+    if (bufferMins < 0) return { text: 'Running late — no buffer', reasons: ['time-buffer'] };
+    if (bufferMins < 5) return { text: 'Tight schedule', reasons: ['time-buffer'] };
+    if (timeBuffer >= 25) return { text: 'Comfortable buffer, frequent services', reasons: [] };
+    return { text: 'On schedule', reasons: [] };
   }
 
   _generateResilienceDetail(legs) {

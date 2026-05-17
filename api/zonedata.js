@@ -336,7 +336,7 @@ export default async function handler(req, res) {
       coffee_available: coffeeDecision.canGet
     };
 
-    const result = renderZones(dashboardData, true);
+    const result = await renderZones(dashboardData, true);
 
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Cache-Control', 'no-cache');

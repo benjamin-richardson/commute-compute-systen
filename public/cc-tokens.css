@@ -1,0 +1,46 @@
+/*
+ * Copyright (c) 2026 Angus Bergman
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * Licensed under AGPL-3.0
+ *
+ * cc-tokens.css — Commute Compute canonical design tokens.
+ *
+ * Single source of truth for DEVELOPMENT-RULES.md Section 22.1 palette.
+ * Do NOT declare :root CSS variables elsewhere in public/*.html files;
+ * link this file instead:
+ *
+ *     <link rel="stylesheet" href="/cc-tokens.css?v=5.14.3">
+ *
+ * Palette compliance is enforced by scripts/comprehensive-compliance-audit.sh
+ * (subsection 22.1). Ad-hoc additions — second-green variants, off-palette
+ * borders, substitute slate tones — are a §22.1 violation and will fail the
+ * audit.
+ */
+
+:root {
+  /* §22.1 Colour Palette (canonical) */
+  --bg-primary: #0f172a;              /* CC Dark — background base */
+  --bg-surface: #1e293b;              /* CC Surface — elevated solid */
+  --bg-card: rgba(30, 41, 59, 0.8);   /* CC Surface with transparency (§22.4) */
+
+  --text-primary: #f1f5f9;            /* White — primary text */
+  --text-muted: #94a3b8;              /* Muted — secondary text, hints */
+
+  --accent: #4fb28e;                  /* CC Green — primary actions */
+  --accent-hover: rgba(79, 178, 142, 0.85);  /* CC Green at 85% — hover (no ad-hoc green) */
+  --accent-purple: #667eea;           /* CC Purple — secondary accents */
+
+  --warning: #fbbf24;                 /* Warning states */
+  --error: #ef4444;                   /* Error states */
+
+  --border: rgba(148, 163, 184, 0.15);      /* Low-contrast neutral separator */
+  --border-strong: rgba(148, 163, 184, 0.3);
+
+  /* Back-compat aliases — keep existing HTML using legacy names rendering
+     correctly against the canonical palette. These forward to the
+     canonical tokens above; do not reintroduce off-palette values here. */
+  --bg-secondary: var(--bg-surface);    /* legacy alias for CC Surface */
+  --text-secondary: var(--text-muted);  /* §22.1 has two text tones only */
+  --purple: var(--accent-purple);       /* legacy alias for CC Purple */
+  --success: var(--accent);             /* §22.1 allows only CC Green */
+}

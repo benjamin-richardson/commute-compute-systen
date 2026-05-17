@@ -87,10 +87,34 @@ class SleepOptimiser {
       localMinute
     } = params || {};
 
-    // Validate inputs - no mock data, return inactive if missing
+    // Validate inputs - no mock data, return inactive if missing.
+    // v5.16.0 CC-FIX-13J — closed null-surface canon: every return path
+    // emits a non-null `surface` field; consumers MUST be able to rely on
+    // that without a null check. The discriminator is `_surfaceSource`.
     if (!targetArrivalMins || !totalJourneyMins || !(currentTime instanceof Date)) {
-      return this._buildInactiveResult();
+      return this._buildInactiveResult('inactive-missing-inputs');
     }
+
+    // v5.15.7 CC-FIX-7b: determinism-input capture. Phase 4.3 founder device
+    // evidence (7 photos, 19 min window) showed bedtime/alarm swinging by up
+    // to 2 hours (6:01am → 8:02am between photos 2 and 4). The engine itself
+    // is a pure function of `targetArrivalMins`, `totalJourneyMins`,
+    // `wakeRoutineMins`, and `sleepHours` — request-scoped clock values
+    // influence ONLY the "has bedtime passed" boolean display branch and the
+    // available-sleep-hours scalar. A 2-hour alarm jump across two requests
+    // 10 minutes apart cannot originate inside this engine; it means the
+    // UPSTREAM caller passed a different `targetArrivalMins` or
+    // `totalJourneyMins`. Surfacing the engine's received inputs as a
+    // diagnostic gives deploy-verify #22 an observable input fingerprint: if
+    // two samples produce different bedtime/alarm strings with identical
+    // fingerprints, the engine has regressed; if the fingerprint itself
+    // drifts between samples, the caller has.
+    const determinismInputs = {
+      targetArrivalMins,
+      totalJourneyMins,
+      wakeRoutineMins,
+      sleepHoursRequested: sleepHours,
+    };
 
     // Use localHour if provided (timezone-correct), otherwise fall back to Date.getHours()
     const currentHour = typeof localHour === 'number' ? localHour : currentTime.getHours();
@@ -99,10 +123,25 @@ class SleepOptimiser {
     const isPastBedtime = currentHour >= 0 && currentHour < 5;
 
     if (!isEveningMode) {
-      return this._buildInactiveResult();
+      return this._buildInactiveResult('inactive-not-evening');
     }
     if (isPastBedtime) {
-      return { ...this._buildInactiveResult(), active: true, displayLine: 'GET SOME REST', secondaryLine: 'Bedtime has passed', sleepAdequacy: 'INSUFFICIENT' };
+      return {
+        ...this._buildInactiveResult('past-bedtime'),
+        active: true,
+        displayLine: 'GET SOME REST',
+        secondaryLine: 'Bedtime has passed',
+        sleepAdequacy: 'INSUFFICIENT',
+        // v5.16.0 CC-FIX-13J — closed null-surface canon override on
+        // the past-bedtime branch: surface mirrors the displayLine intent
+        // (active recommendation rather than the inactive default).
+        surface: 'Get some rest',
+        _surfaceSource: 'past-bedtime',
+        // v5.15.7 CC-FIX-7b: determinism-input fingerprint also surfaces on
+        // the past-bedtime branch so deploy-verify #22 can assert stability
+        // across samples that straddle the 5am boundary.
+        _engineDeterminismInputs: determinismInputs,
+      };
     }
 
     // Clamp sleep hours to reasonable range
@@ -148,7 +187,18 @@ class SleepOptimiser {
       sleepAdequacy,
       displayLine,
       // When bedtime passed, displayLine shows ALARM — secondary shows bedtime context
-      secondaryLine: displayLine.startsWith('ALARM') ? 'BED BY ' + bedtime : 'ALARM ' + alarmTime
+      secondaryLine: displayLine.startsWith('ALARM') ? 'BED BY ' + bedtime : 'ALARM ' + alarmTime,
+      // v5.16.0 CC-FIX-13J — closed null-surface canon: active path mirrors
+      // displayLine onto a non-null `surface` field with a stable
+      // `_surfaceSource` discriminator. Consumers reading `result.surface`
+      // can rely on a non-null string on every code path.
+      surface: displayLine,
+      _surfaceSource: 'active-recommendation',
+      // v5.15.7 CC-FIX-7b: determinism-input fingerprint surfaced on every
+      // active-result path. Two samples with identical fingerprints MUST
+      // produce identical (alarmTime, bedtime); drift of the fingerprint
+      // itself indicates the caller has changed its inputs to the engine.
+      _engineDeterminismInputs: determinismInputs
     };
   }
 
@@ -158,9 +208,18 @@ class SleepOptimiser {
 
   /**
    * Build inactive result when sleep optimiser is not applicable.
+   *
+   * v5.16.0 CC-FIX-13J — closed null-surface canon. Every inactive path
+   * carries a non-null `surface` field plus a `_surfaceSource` reason
+   * token. The `displayLine` field stays nullable for back-compat with
+   * existing renderer fallbacks; downstream consumers should migrate to
+   * `surface` and rely on it being non-null.
+   *
+   * @param {string} [reasonToken='inactive-missing-inputs'] - `_surfaceSource` discriminator
    * @returns {Object} Inactive sleep result
    */
-  _buildInactiveResult() {
+  _buildInactiveResult(reasonToken) {
+    const _reason = reasonToken || 'inactive-missing-inputs';
     return {
       active: false,
       isEveningMode: false,
@@ -172,7 +231,9 @@ class SleepOptimiser {
       availableSleepHours: null,
       sleepAdequacy: null,
       displayLine: null,
-      secondaryLine: null
+      secondaryLine: null,
+      surface: 'On schedule',
+      _surfaceSource: _reason
     };
   }
 
